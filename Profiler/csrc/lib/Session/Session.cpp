@@ -555,9 +555,12 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
       }
     }
 
-    auto metric = std::make_shared<KernelMetric>(
-        event.startTimeNs, event.endTimeNs, 1, event.deviceId,
-        static_cast<uint64_t>(deviceType), event.streamId);
+    auto makeMetric = [&] {
+      // Tree and trace data aggregate metrics in place.
+      return std::make_shared<KernelMetric>(
+          event.startTimeNs, event.endTimeNs, 1, event.deviceId,
+          static_cast<uint64_t>(deviceType), event.streamId);
+    };
     auto vendorMetrics =
         makeVendorMetrics(association, event, syntheticTimelineEvent);
     auto mergeOpSummaryIntoExistingScope =
@@ -579,17 +582,22 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
     if (!syntheticTimelineEvent && !runtimeOnly) {
       if (!mergeOpSummaryIntoExistingScope &&
           !mergeNvidiaActivityIntoExistingScope) {
-        treeData->addMetric(scopeId, metric);
+        treeData->addMetric(scopeId, makeMetric());
       }
       treeData->addMetrics(scopeId, vendorMetrics);
     }
     // FlagPrism end
     if (timelineData) {
+      auto timelineScopeId = scopeId;
+      if (topspti && runtimeOnly && association.runtimeEvent.scopeId != 0) {
+        timelineScopeId = Scope::getNewScopeId();
+        timelineData->addOp(timelineScopeId, makeUniqueRuntimeOpName(event));
+      }
       if (!mergeOpSummaryIntoExistingScope &&
           !mergeNvidiaActivityIntoExistingScope) {
-        timelineData->addMetric(scopeId, metric);
+        timelineData->addMetric(timelineScopeId, makeMetric());
       }
-      timelineData->addMetrics(scopeId, vendorMetrics);
+      timelineData->addMetrics(timelineScopeId, vendorMetrics);
     }
     overlayCount++;
   }
