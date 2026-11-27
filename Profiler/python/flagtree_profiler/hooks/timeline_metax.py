@@ -74,7 +74,7 @@ class MetaxTimelineHook(LateTimelineHook):
         from ..flags import set_instrumentation_on
         if getattr(MACABackend, 'optimized_llvm_transform_version', None) != 1:
             raise RuntimeError(
-                'MetaX requires the packaged optimized LLVM compiler/launch patch'
+                'MetaX Detail requires FlagTree optimized LLVM transform ABI v1'
             )
         if InstrumentationHook.active_count:
             raise RuntimeError('Another instrumentation backend is active')

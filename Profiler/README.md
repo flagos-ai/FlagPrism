@@ -29,6 +29,13 @@ Detail relies on the backend's compiler and runtime integration, and
 supported observation scopes and fields vary by backend.
 On NVIDIA, both levels capture the full thread block for each selected CTA
 using the block dimensions from the compiled kernel.
+NVIDIA and MetaX Detail require a FlagTree host that calls
+`transform_optimized_llvm` after optimization and validates the launch before
+allocating profiling scratch. For NVIDIA, check that the host advertises
+`optimized_llvm_transform_version = 1` and
+`profile_admission_version = 2`. MetaX requires transform ABI v1 and the
+matching launcher callback. For Enflame, see the
+[GCU compiler and runtime requirements](../docs/enflame.md).
 
 On Ascend, the late observer and structure indexer use upstream LLVM 15 in
 separate processes. Install both alongside the isolated Profiler package, with

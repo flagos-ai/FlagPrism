@@ -165,7 +165,8 @@ class TimelineInstrumentationMixin:
         if getattr(driver.CudaLauncher, 'profile_admission_version',
                    None) != 2:
             raise RuntimeError(
-                'Rebuild the launcher with preallocation-admission.patch v2')
+                'NVIDIA Detail requires FlagTree launcher preallocation admission ABI v2'
+            )
         paths = [
             libtriton.__file__, driver.__file__, __file__,
             str(Path(__file__).with_name('instrumentation.py')),

@@ -71,7 +71,7 @@ class LateTimelineHook(InstrumentationHook):
         from triton.backends.nvidia.compiler import CUDABackend
         if getattr(CUDABackend, 'optimized_llvm_transform_version', None) != 1:
             raise RuntimeError(
-                'Install optimized-llvm.patch and the matching packaged late recorder'
+                'NVIDIA Detail requires FlagTree optimized LLVM transform ABI v1'
             )
         inherited = super()._timeline_fingerprint()
         from .. import timeline_nvidia_late_compile, timeline_nvidia_late_raw

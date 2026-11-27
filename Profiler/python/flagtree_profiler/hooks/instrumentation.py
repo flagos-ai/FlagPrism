@@ -100,7 +100,7 @@ class CudaAllocator:
             self._census_admission.set(None)
             if admitted != (size, alignment):
                 raise RuntimeError(
-                    'NVIDIA census allocation requires compiler/launch preflight; rebuild the launcher with preallocation-admission.patch'
+                    'NVIDIA census requires launch admission before profiling scratch allocation'
                 )
         if alignment != self.instrumentation_hook.profile_buffer_alignment:
             raise RuntimeError(
