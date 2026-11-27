@@ -97,11 +97,13 @@ TOPSPTI runtime/driver callbacks 建立 correlation ID 与 Triton scope 的映�
 kernel activities 提供设备 start/end（ns）、device ID、stream ID 和 kernel 名称。
 活动按 API 启动时的会话归属过滤，暂停期间的 kernel 不计入报告。
 同一 vendor 暂不支持重叠会话；拒绝创建不会残留无效会话路径。
-flush 会同步当前 GCU 并检查 dropped records；无效时间戳或丢失记录报错。
+flush 会同步当前 GCU，丢失记录时报告错误。设备时间戳缺失或无效的活动
+保留在 `.vendor.json` 中，供检查发射几何和采集状态。
 
-输出使用公共 Hatchet、timeline、meta、vendor 格式。基础 kernel 时间来自设备，
-没有 host timing fallback。此实现没有声明支持硬件性能计数器：必需但未支持的
-指标报错，可选指标记录 unsupported 原因。
+输出使用公共 Hatchet、timeline、meta、vendor 格式。Hatchet 的 kernel 时间来自
+有效的 TOPSPTI 设备时间戳，host API 和拷贝活动保留各自的时间线记录。统一验收
+要求每个实际 Triton kernel 都有设备时间。此实现没有声明支持硬件性能计数器：
+必需但未支持的指标报错，可选指标记录 unsupported 原因。
 
 ## Detail 时间线
 
