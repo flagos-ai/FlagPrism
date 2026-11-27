@@ -127,6 +127,15 @@ FLAGTREE_BACKEND=nvidia FLAGPRISM_BACKEND=nvidia \
 TRITON_BUILD_FLAGPRISM=ON python -m pip install . --no-build-isolation
 ```
 
+For an AMD-only FlagPrism build, use a FlagTree build with the AMD codegen
+backend and a ROCm installation. This builds the ROCtracer runtime and the
+AMD Detail recorder.
+
+```bash
+FLAGPRISM_BACKEND=amd TRITON_BUILD_FLAGPRISM=ON \
+python -m pip install . --no-build-isolation
+```
+
 ## Usage
 
 ### Basic usage

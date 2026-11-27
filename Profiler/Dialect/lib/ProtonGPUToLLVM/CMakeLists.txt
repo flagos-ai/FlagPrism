@@ -13,9 +13,9 @@ add_triton_library(ProtonGPUToLLVM
     ProtonAnalysis
 )
 
-if(FLAGPRISM_BUILD_VENDOR_LOWERING)
+if(FLAGPRISM_BACKEND MATCHES "^(all|nvidia)$")
   add_subdirectory(ProtonNvidiaGPUToLLVM)
-  if(NOT FLAGPRISM_BACKEND STREQUAL "nvidia")
-    add_subdirectory(ProtonAMDGPUToLLVM)
-  endif()
+endif()
+if(FLAGPRISM_BACKEND MATCHES "^(all|amd)$")
+  add_subdirectory(ProtonAMDGPUToLLVM)
 endif()

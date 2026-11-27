@@ -11,40 +11,18 @@
 #endif
 // FlagPrism end
 
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_ASCEND
 #include "Profiler/Vendor/CannAdapter.h"
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_TIANSHU
 #include "Profiler/Vendor/TianshuAdapter.h"
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_MTHREADS
 #include "Profiler/Vendor/MthreadsAdapter.h"
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS)
-// FlagPrism: do not include the NVIDIA adapter in an Enflame-only build.
+#ifdef FLAGPRISM_PROFILER_NVIDIA
 #include "Profiler/Vendor/NvidiaAdapter.h"
 #endif
-// FlagPrism end
 #include "Utility/String.h"
 
 namespace proton {
@@ -65,50 +43,29 @@ const VendorAdapter *VendorAdapterRegistry::find(const std::string &name) {
   if (lower == "enflame" || lower == "gcu" || lower == "tops")
     return &EnflameAdapter::instance();
 #endif
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_ASCEND
   if (lower == "cann") {
     return &CannAdapter::instance();
   }
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_TIANSHU
   if (lower == "tianshu" || lower == "corex" || lower == "iluvatar") {
     return &TianshuAdapter::instance();
   }
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_MTHREADS
   if (lower == "mthreads" || lower == "musa") {
     // FlagPrism: keep the MThreads adapter registered in mthreads-only builds.
     return &MthreadsAdapter::instance();
   }
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS)
+#ifdef FLAGPRISM_PROFILER_NVIDIA
   // FlagPrism: expose NVIDIA under an explicit vendor name while retaining
   // the existing "cupti" profiler entry point for compatibility.
   if (lower == "nvidia" || lower == "cuda") {
     return &NvidiaAdapter::instance();
   }
 #endif
-  // FlagPrism end
   return nullptr;
 }
 
@@ -125,39 +82,18 @@ std::vector<std::string> VendorAdapterRegistry::names() {
 #ifdef FLAGPRISM_BACKEND_ENFLAME
   result.push_back("enflame");
 #endif
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_ASCEND
   result.push_back("cann");
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_TIANSHU
   result.push_back("tianshu");
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_MTHREADS
   result.push_back("mthreads");
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS)
+#ifdef FLAGPRISM_PROFILER_NVIDIA
   result.push_back("nvidia");
 #endif
-  // FlagPrism end
   return result;
 }
 

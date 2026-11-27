@@ -66,7 +66,7 @@ endif()
 set(FLAGTREE_PROFILER_CUDA_RUNTIME OFF)
 set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME OFF)
 if(FLAGTREE_PROFILER_GPU_RUNTIME)
-  if(FLAGPRISM_BACKEND STREQUAL "hcu")
+  if(FLAGPRISM_BACKEND MATCHES "^(amd|hcu)$")
     set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME ON)
   elseif(FLAGPRISM_BACKEND STREQUAL "nvidia")
     set(FLAGTREE_PROFILER_CUDA_RUNTIME ON)
@@ -74,6 +74,16 @@ if(FLAGTREE_PROFILER_GPU_RUNTIME)
     set(FLAGTREE_PROFILER_CUDA_RUNTIME ON)
     set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME ON)
   endif()
+endif()
+
+if(FLAGPRISM_BACKEND STREQUAL "amd" AND FLAGTREE_PROFILER_ROCTRACER_RUNTIME)
+  find_path(ROCTRACER_INCLUDE_DIR roctracer/roctracer.h
+    HINTS "$ENV{ROCM_PATH}/include" /opt/rocm/include
+          "${FLAGTREE_SOURCE_DIR}/third_party/amd/backend/include" REQUIRED)
+  find_path(FLAGPRISM_ROCM_INCLUDE_DIR hip/hip_runtime_api.h
+    HINTS "$ENV{HIP_PATH}/include" "$ENV{ROCM_PATH}/include" /opt/rocm/include
+          "${FLAGTREE_SOURCE_DIR}/third_party/amd/backend/include" REQUIRED)
+  include_directories(SYSTEM "${FLAGPRISM_ROCM_INCLUDE_DIR}")
 endif()
 
 if(FLAGPRISM_BACKEND STREQUAL "hcu")
@@ -170,6 +180,12 @@ function(add_profiler_library name)
     FLAGTREE_PROFILER_CUDA_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_CUDA_RUNTIME}>
     FLAGTREE_PROFILER_ROCTRACER_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_ROCTRACER_RUNTIME}>)
   flagprism_apply_backend_compile_definitions(${name})
+  foreach(vendor IN ITEMS ascend tianshu mthreads nvidia)
+    if(FLAGPRISM_BACKEND MATCHES "^(all|${vendor})$")
+      string(TOUPPER "${vendor}" vendor_define)
+      target_compile_definitions(${name} PRIVATE FLAGPRISM_PROFILER_${vendor_define})
+    endif()
+  endforeach()
   if(FLAGTREE_MTHREADS_MUPTI_INCLUDE_DIR AND
      (FLAGPRISM_BACKEND STREQUAL "mthreads" OR
       FLAGPRISM_BACKEND STREQUAL "all"))

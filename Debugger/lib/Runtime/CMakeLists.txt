@@ -18,7 +18,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/MACA.cmake)
 
 if(NOT COMMAND flagprism_enable_debugger_runtime)
   function(flagprism_enable_debugger_runtime target)
-    if(FLAGPRISM_BACKEND STREQUAL "hcu")
+    if(FLAGPRISM_BACKEND MATCHES "^(amd|hcu)$")
       flagtree_debugger_enable_hip(${target})
       return()
     endif()
