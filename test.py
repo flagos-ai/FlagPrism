@@ -194,11 +194,25 @@ def check_reports(stage, tool, base, launched, level=1):
         assert not missing, f"Missing device timings for Triton kernels: {missing}"
         meta = base.with_suffix(".meta.json")
         if meta.exists():
-            config = json.loads(meta.read_text()).get("config", {})
+            metadata = json.loads(meta.read_text())
+            config = metadata.get("config", {})
             assert (
                 str(config.get("runtime_host_timing_fallback",
                                "false")).lower()
                 != "true"), "Host timing fallback is not a device measurement"
+            if metadata.get("backend") == "enflame":
+                vendor = json.loads(
+                    base.with_suffix(".vendor.json").read_text())
+                timed = [
+                    row["runtime_event"]["op_name"]
+                    for row in vendor["associations"]
+                    if row["source"] == "topspti_activity"
+                    and 0 < row["runtime_event"]["start_time_ns"] <
+                    row["runtime_event"]["end_time_ns"]
+                ]
+                assert all(
+                    any(kernel in name for name in timed) for kernel in
+                    launched), "Missing TOPSPTI device kernel timing"
         return {"profiled_kernels": matches}
     return {}
 

@@ -506,13 +506,19 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
       continue;
     }
     auto event = association.runtimeEvent;
+    const bool topspti = association.source.rfind("topspti_", 0) == 0;
+    // TOPSPTI can return geometry without device timestamps. Keep those
+    // records in the vendor artifact without inventing a timed interval.
+    if (topspti && (!event.startTimeNs || event.endTimeNs <= event.startTimeNs))
+      continue;
     // FlagPrism：API/copy/synchronization intervals belong only in the
     // timeline; inserting them as KernelMetric tree entries would inflate
     // kernel totals.
     const bool runtimeOnly = (association.source.rfind("mcpti_", 0) == 0 &&
                               association.source != "mcpti_activity") ||
                              (association.source.rfind("hcu_", 0) == 0 &&
-                              association.source != "hcu_activity");
+                              association.source != "hcu_activity") ||
+                             (topspti && association.source != "topspti_activity");
     // FlagPrism end
     bool syntheticTimelineEvent = false;
 
