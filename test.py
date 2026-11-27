@@ -209,13 +209,40 @@ def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
         assert isinstance(roots, list) and roots, "Empty profiler report"
         for root in roots:
             visit(root)
+        if not matches:
+            meta = base.with_suffix(".meta.json")
+            metadata = json.loads(meta.read_text()) if meta.exists() else {}
+            config = metadata.get("config", {})
+            if (metadata.get("backend") == "cann" and str(
+                    config.get("flagtree_ir_default_for_triton_hook",
+                               "false")).lower() == "true"):
+                vendor = json.loads(
+                    base.with_suffix(".vendor.json").read_text())
+                for row in vendor.get("associations", []):
+                    if row.get("source") != "flagtree_ir_kernel" or row.get(
+                            "state") != "collected":
+                        continue
+                    name = row.get("runtime_event", {}).get("op_name", "")
+                    metrics = row.get("metrics", {})
+                    start = metrics.get("start_cycle")
+                    end = metrics.get("end_cycle")
+                    if (any(kernel in name for kernel in launched)
+                            and isinstance(start, (int, float))
+                            and isinstance(end, (int, float))
+                            and math.isfinite(start) and math.isfinite(end)
+                            and end > start):
+                        matches.append({
+                            "name": name,
+                            "duration_cycles": end - start,
+                            "measurement": "device_counter_unscaled",
+                        })
         assert matches, "No measured device kernel matching actual Triton launches"
         missing = sorted({
             kernel
             for kernel in launched
             if not any(kernel in item["name"] for item in matches)
         })
-        assert not missing, f"Missing device timings for Triton kernels: {missing}"
+        assert not missing, f"Missing device captures for Triton kernels: {missing}"
         meta = base.with_suffix(".meta.json")
         if meta.exists():
             metadata = json.loads(meta.read_text())

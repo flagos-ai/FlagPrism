@@ -7,6 +7,7 @@ Capture uses new immutable directories per compiler invocation.
 from __future__ import annotations
 import hashlib
 import base64
+import inspect
 import json
 import os
 from pathlib import Path
@@ -267,10 +268,16 @@ def prepare(event):
         (output / 'source.mlir').write_bytes(source_bytes)
         abi = source_abi(source, trace_source_argument=trace_source_argument)
         from triton.backends.ascend import utils as ascend_utils
-        runtime_arch = ascend_utils.get_ascend_arch_from_env()
-        abi['ffts_control_present'] = bool(
-            ascend_utils.is_ffts_supported(runtime_arch)
-            and not ascend_utils.force_disable_ffts())
+        runtime_arch = event.metadata['target'].arch
+        ffts_supported = ascend_utils.is_ffts_supported(runtime_arch)
+        ffts_disabled = False
+        if ffts_supported:
+            disable_ffts = ascend_utils.force_disable_ffts
+            if inspect.signature(disable_ffts).parameters:
+                ffts_disabled = disable_ffts(runtime_arch)
+            else:
+                ffts_disabled = disable_ffts()
+        abi['ffts_control_present'] = bool(ffts_supported and not ffts_disabled)
         abi['ffts_basis'] = 'actual_FlagTree_launch_struct_configuration'
         abi['runtime_arch'] = runtime_arch
         driver_source = Path(ascend_utils.__file__).with_name('driver.py')
