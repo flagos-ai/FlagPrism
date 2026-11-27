@@ -42,6 +42,14 @@ class _DebuggerComponent:
         apply_compile_options(options)
 
     @staticmethod
+    def transform_backend_artifact(backend, stage, value, metadata, options):
+        if backend != "gcu" or not metadata.get("debug_enabled"):
+            return value
+        from .gcu_timeline import transform_compiler_artifact
+
+        return transform_compiler_artifact(stage, value, metadata, options)
+
+    @staticmethod
     def on_statement_event(event) -> None:
         from .statement import annotate_statement
 
