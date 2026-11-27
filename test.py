@@ -438,8 +438,10 @@ def worker(args):
                 captures.append(
                     dict(level=level,
                          bundle=str(bundle),
+                         records=check_detail_records(bundle, level),
                          scopes=check_timeline_bundle(bundle,
                                                       bundle / "views")))
+            run(base, None)
             result["captures"] = captures
         else:
             run(base, capture_options)
@@ -491,6 +493,38 @@ def git_revision(path):
     except FileNotFoundError:
         return None
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def check_detail_records(bundle, level):
+    from flagtree.debugger.observation_plan import requested_record_fields
+    from flagtree.profiler.timeline_capture_store import load_capture
+
+    timeline = bundle / 'timeline'
+    index = json.loads((timeline / 'index.json').read_text())
+    assert index['captures'], 'No retained Detail captures'
+    summary = []
+    for entry in index['captures']:
+        capture = load_capture(timeline, entry['capture_file'])
+        owner = capture['owner']
+        assert owner['readback_integrity']['status'] == 'passed'
+        assert owner['submission_outcome'] == 'returned'
+        metadata = capture['metadata']
+        compiler = metadata['compiler_metadata']
+        plan = (metadata.get('automatic_plan', {}).get('event_plan')
+                or compiler.get('debug_observation_plan'))
+        if plan:
+            assert tuple(plan['record_contract']['requested_fields']) == (
+                requested_record_fields(level)), 'Wrong compiled Detail policy'
+        else:
+            assert compiler['flagprism_detail_level'] == level
+            assert compiler['debug_automatic_plan']
+        summary.append(
+            dict(invocation_id=entry['invocation_id'],
+                 binary_id=entry['binary_id'],
+                 plan_sha256=plan.get('plan_sha256') if plan else None,
+                 readback_bytes=owner['readback_integrity']
+                 ['actual_raw_bytes']))
+    return summary
 
 
 def check_timeline_bundle(bundle, output):

@@ -102,7 +102,8 @@ FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1 \
 ## 专项回归
 
 `--stages detail` 在同一进程中依次运行 Detail 1→2→1。每次重新生成固定输入，
-验证实际 Triton launch 和 CPU 参考结果，检查会话退出并从各自的捕获生成 HTML
+验证实际 Triton launch 和 CPU 参考结果，核对每次读回及其实际编译计划所采用的 Detail 等级，
+检查退出后同进程内普通运行，并从各自的捕获生成 HTML
 与两份 Perfetto 文件。验收已生成的 `.pftrace` 时，可用 Perfetto UI 或 Trace Processor
 打开，检查视图和来源对应关系。
 

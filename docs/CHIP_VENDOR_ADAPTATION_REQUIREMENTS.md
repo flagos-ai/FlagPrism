@@ -396,7 +396,23 @@ public:
 
 已有的 FlagTree 编译回调和 launch 接口应优先复用；新后端尚未接入时，在 FlagTree 侧补齐相应的编译和启动接入，采集和解析逻辑放在 FlagPrism。
 
-## 6. 验证
+## 6. Detail 时间线
+
+Detail 通过 [DetailBackend](../Profiler/python/flagtree_profiler/timeline_backends.py) 选择采集实现。注册项声明目标别名、采集实现、容量和已有的启动方式。共享 `hip` 目标的后端还需要用实际 driver 区分。普通 Profiler 和 Debugger 分别沿用前面的入口。
+
+接入者需要提供以下三个阶段。兼容型号先复用已有实现并运行第 7 节验收。
+
+| 阶段 | 后端需要提供的证据 |
+| --- | --- |
+| 编译枚举 | 从实际编译输入取得稳定的观测点、源码和操作语义，交给已有观测策略生成计划 |
+| 插桩 | 按计划生成目标代码，保留计划、二进制、记录布局和 ABI 的关联 |
+| 解码 | 将实际回读的记录转换为带来源、执行单元、时钟域和完整性状态的标准事件。等待区间需要对应的两个端点 |
+
+[海光](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)复用 LLVM 编译、会话和解码流程，选用 HIP transport，并为宿主提供优化后阶段和 scratch 启动校验。调整一条目标指令的识别时，应在原生 recorder 的目标实现中修改该规则。SDK 不同时，只替换实际不同的设备分配、初始化、完成和读回操作。昇腾和燧原用现有 Debugger 隐藏参数，公共启动代码管理 invocation 和缓冲归属。
+
+## 7. 验证
+
+Detail 使用 [根测试入口](TESTING.md#专项回归)检查同进程 L1→L2→L1、读回和源码锚点，并检查会话结束后的普通运行。用 HTML 和两份 Perfetto 核实同一观测范围内的事件和角色阶段。
 
 适配后，在目标芯片上进入 FlagPrism 仓库根目录，运行统一算子验收：
 
