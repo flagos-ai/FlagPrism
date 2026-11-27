@@ -107,7 +107,7 @@ def to_cpu(value, torch):
     return value
 
 
-def check_reports(stage, tool, base, launched, level=1):
+def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
     if stage == "debugger":
         runs = tool.take_exported_runs()
         assert runs, "No exported debugger runs"
@@ -115,6 +115,7 @@ def check_reports(stage, tool, base, launched, level=1):
         full_value_records = 0
         summary_sources = set()
         captured = set()
+        verified_inputs = set()
         for run in runs:
             decoded = run["decoded"]
             assert decoded["header"][
@@ -134,6 +135,12 @@ def check_reports(stage, tool, base, launched, level=1):
                     full_records), "Incomplete L2 tensor export"
                 assert any(a["kind"] == "value"
                            for a in artifacts), "No L2 value tensors"
+                matrix_loads = {
+                    row["opId"]: row["statementResultName"]
+                    for row in run.get("debug_tracked_table", ())
+                    if matrix_inputs and row.get("mlirOpName") == "tt.load"
+                    and row.get("statementResultName") in matrix_inputs
+                }
                 for artifact in artifacts:
                     tensor = np.load(artifact["path"], allow_pickle=False)
                     assert tensor.size > 0, "Empty L2 tensor"
@@ -141,6 +148,15 @@ def check_reports(stage, tool, base, launched, level=1):
                             ), "L2 tensor shape mismatch"
                     assert (tensor.nbytes == artifact["payload_length"]
                             ), "L2 tensor payload size mismatch"
+                    name = matrix_loads.get(artifact["op_id"])
+                    if name is not None and artifact["kind"] == "value":
+                        instance = artifact["logical_instance_id"]
+                        expected_input = matrix_inputs[name][instance]
+                        np.testing.assert_array_equal(
+                            tensor.reshape(-1),
+                            expected_input,
+                            err_msg=f"L2 input {name}, instance {instance}")
+                        verified_inputs.add((name, instance))
                 full_value_records += len(full_records)
             else:
                 assert any(r["record_kind"] in (
@@ -160,13 +176,21 @@ def check_reports(stage, tool, base, launched, level=1):
             captured.add(report["kernel_name"])
         missing = sorted(set(launched) - captured)
         assert not missing, f"Missing debugger captures for Triton kernels: {missing}"
-        return {
+        if matrix_inputs:
+            expected_inputs = {(name, instance)
+                               for name, tiles in matrix_inputs.items()
+                               for instance in range(len(tiles))}
+            assert verified_inputs == expected_inputs, "Missing L2 matrix input tiles"
+        details = {
             "debug_runs": len(runs),
             "dynamic_records": total,
             "captured_kernels": sorted(captured),
             "full_value_records": full_value_records,
             "summary_sources": sorted(summary_sources),
         }
+        if matrix_inputs:
+            details["verified_matrix_input_tiles"] = len(verified_inputs)
+        return details
     if stage == "profiler":
         roots = json.loads(base.with_suffix(".hatchet").read_text())
         matches = []
@@ -392,8 +416,17 @@ def worker(args):
             result["captures"] = captures
         else:
             run(base, capture_options)
+            matrix_inputs = None
+            if (stage == "debugger" and args.level == 2
+                    and torch.device(device).type == "npu"
+                    and case["kind"] == "matmul"):
+                matrix_inputs = {
+                    name: reference[key].reshape(-1, 256).numpy()
+                    for name, key in (("a", "x"), ("b", "y"))
+                }
             result.update(
-                check_reports(stage, tool, base, launched, args.level))
+                check_reports(stage, tool, base, launched, args.level,
+                              matrix_inputs))
         result.update(status="PASS", launched_kernels=launched)
     except Exception as error:
         result.update(error=str(error), traceback=traceback.format_exc())

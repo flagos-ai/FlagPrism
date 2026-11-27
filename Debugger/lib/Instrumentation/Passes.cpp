@@ -3331,7 +3331,7 @@ void lowerOneRecordOp(OpBuilder &builder, Operation *recordOp,
   Location loc = recordOp->getLoc();
   builder.setInsertionPoint(recordOp);
   StringRef opName = recordOp->getName().getStringRef();
-#ifdef FLAGPRISM_BACKEND_ENFLAME
+#if defined(FLAGPRISM_BACKEND_ENFLAME) || defined(FLAGPRISM_BACKEND_ASCEND)
   // L2 already exports the complete observed tensor. Its summary bundles are
   // reconstructed from that payload on the host, avoiding duplicate device
   // reductions and their register pressure. L1 keeps device-side summaries.
@@ -3777,7 +3777,7 @@ Operation *createRecordSummaryBundleOp(OpBuilder &builder, Operation *anchor,
   state.addAttribute("collectors", target.collectors);
   // Only a target with its own value payload can reconstruct its summary.
   // A different L2 target in the same kernel must not suppress L1 summaries.
-#ifdef FLAGPRISM_BACKEND_ENFLAME
+#if defined(FLAGPRISM_BACKEND_ENFLAME) || defined(FLAGPRISM_BACKEND_ASCEND)
   if (target.hasFullValueRef)
     state.addAttribute("host_summary", builder.getUnitAttr());
 #endif
@@ -4273,6 +4273,117 @@ bool simplifyOneDebugRecordMaterialize(
   return true;
 }
 
+#ifdef FLAGPRISM_BACKEND_ASCEND
+std::optional<int64_t> constantInteger(Value value) {
+  auto constant = value.getDefiningOp<arith::ConstantOp>();
+  if (constant)
+    if (auto attr = dyn_cast<IntegerAttr>(constant.getValue()))
+      return attr.getInt();
+  return std::nullopt;
+}
+
+bool isMatrixInputPayload(Value words) {
+  auto bitcast = words.getDefiningOp<arith::BitcastOp>();
+  if (!bitcast || !isa<Float32Type>(getElementType(bitcast.getIn().getType())))
+    return false;
+  auto reshape = bitcast.getIn().getDefiningOp<tensor::ReshapeOp>();
+  if (!reshape)
+    return false;
+  Value input = reshape.getSource();
+  return llvm::any_of(input.getUsers(), [input](Operation *user) {
+    return user->getName().getStringRef() == "linalg.matmul" &&
+           user->getNumOperands() >= 2 &&
+           (user->getOperand(0) == input || user->getOperand(1) == input);
+  });
+}
+
+// On CANN the scalar extraction loop can miscompile a view of a matmul input
+// that is also used by the matrix engine. Rebuild the exact contiguous copy
+// when lane order, the uniform mask, and the debugger destination all match.
+bool simplifyMatrixInputPayload(OpBuilder &builder, scf::ForOp loop) {
+  if (!loop->hasAttr("ExtractedLoadOrStore") || loop.getNumResults() != 0 ||
+      constantInteger(loop.getLowerBound()) != 0 ||
+      constantInteger(loop.getStep()) != 1)
+    return false;
+  auto &body = loop.getBody()->getOperations();
+  if (body.size() != 6)
+    return false;
+  auto next = body.begin();
+  auto lane = dyn_cast<tensor::ExtractOp>(&*next++);
+  auto add = dyn_cast<arith::AddIOp>(&*next++);
+  auto index = dyn_cast<arith::IndexCastOp>(&*next++);
+  auto word = dyn_cast<tensor::ExtractOp>(&*next++);
+  auto gate = dyn_cast<scf::IfOp>(&*next++);
+  if (!lane || !add || !index || !word || !gate || gate.getNumResults() != 0 ||
+      !gate.getElseRegion().empty() ||
+      lane.getIndices() != ValueRange{loop.getInductionVar()} ||
+      word.getIndices() != ValueRange{loop.getInductionVar()} ||
+      add.getRhs() != lane.getResult() || add.getLhs() == lane.getResult() ||
+      index.getIn() != add.getResult() ||
+      !isMatrixInputPayload(word.getTensor()))
+    return false;
+
+  auto wordsType = dyn_cast<RankedTensorType>(word.getTensor().getType());
+  auto size = wordsType && wordsType.getRank() == 1 ? wordsType.getDimSize(0)
+                                                    : ShapedType::kDynamic;
+  auto bound = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
+  if (ShapedType::isDynamic(size) || !bound ||
+      constantInteger(bound.getRhs()) != size)
+    return false;
+  auto maskedSize = bound.getLhs().getDefiningOp<arith::MulIOp>();
+  if (!maskedSize || constantInteger(maskedSize.getRhs()) != size)
+    return false;
+  auto maskCast = maskedSize.getLhs().getDefiningOp<arith::IndexCastUIOp>();
+  auto extension = lane.getTensor().getDefiningOp<arith::ExtUIOp>();
+  if (!maskCast || maskCast.getIn() != gate.getCondition() || !extension)
+    return false;
+  Operation *range = extension.getIn().getDefiningOp();
+  if (!range || !range->hasAttr("tt.from_make_range"))
+    return false;
+  auto start = range->getAttrOfType<IntegerAttr>("tt.make_range_offset");
+  auto count = range->getAttrOfType<IntegerAttr>("tt.make_range_size");
+  if (!start || !count || start.getInt() != 0 || count.getInt() != size)
+    return false;
+
+  auto &stores = gate.thenBlock()->getOperations();
+  if (stores.size() != 4)
+    return false;
+  auto cast = dyn_cast<memref::ReinterpretCastOp>(&stores.front());
+  auto store = dyn_cast<memref::StoreOp>(
+      gate.thenBlock()->getTerminator()->getPrevNode());
+  if (!cast || !store || !isSingleElementI32MemRef(cast.getType()) ||
+      !isDebugHiddenArgMemref(cast.getSource()) ||
+      cast.getOffsets() != ValueRange{index.getResult()} ||
+      store.getMemRef() != cast.getResult() ||
+      store.getValue() != word.getResult() || store.getIndices().size() != 1 ||
+      constantInteger(store.getIndices().front()) != 0)
+    return false;
+
+  Location loc = loop.getLoc();
+  builder.setInsertionPoint(loop);
+  auto vectorType = MemRefType::get(
+      {size}, builder.getI32Type(),
+      StridedLayoutAttr::get(builder.getContext(), ShapedType::kDynamic, {1}),
+      cast.getType().getMemorySpace());
+  builder.create<scf::IfOp>(
+      loc, gate.getCondition(), [&](OpBuilder &nested, Location thenLoc) {
+        Value offset = nested.create<arith::IndexCastOp>(
+            thenLoc, nested.getIndexType(), add.getLhs());
+        auto destination = nested.create<memref::ReinterpretCastOp>(
+            thenLoc, vectorType, cast.getSource(), offset,
+            ArrayRef<OpFoldResult>{nested.getIndexAttr(size)},
+            ArrayRef<OpFoldResult>{nested.getIndexAttr(1)});
+        OperationState copy(thenLoc, kMaterializeInDestinationOpName);
+        copy.addOperands({word.getTensor(), destination.getResult()});
+        copy.addAttribute("writable", nested.getUnitAttr());
+        nested.create(copy);
+        nested.create<scf::YieldOp>(thenLoc);
+      });
+  loop.erase();
+  return true;
+}
+#endif
+
 struct SimplifyRecordMemrefWritesPass
     : public PassWrapper<SimplifyRecordMemrefWritesPass,
                          OperationPass<ModuleOp>> {
@@ -4306,6 +4417,12 @@ struct SimplifyRecordMemrefWritesPass
       if (name == kTensorInsertOpName || name == kLinalgFillOpName)
         op->erase();
     }
+#ifdef FLAGPRISM_BACKEND_ASCEND
+    SmallVector<scf::ForOp> loops;
+    module.walk([&](scf::ForOp loop) { loops.push_back(loop); });
+    for (scf::ForOp loop : loops)
+      simplifyMatrixInputPayload(builder, loop);
+#endif
   }
 
   StringRef getArgument() const final {

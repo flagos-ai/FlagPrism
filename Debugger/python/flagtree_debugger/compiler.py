@@ -762,9 +762,9 @@ def run_ttir_debug_passes_if_needed(mod, metadata: dict) -> None:
         fd.get_debug_full_dump_payload_bytes_per_instance(mod))
     metadata["debug_full_dump_plan"] = json.loads(
         fd.get_debug_full_dump_plan_json(mod))
-    metadata["debug_host_summary_bundles"] = (
-        _target_backend(metadata) in {"gcu", "enflame"}
-        and metadata["debug_full_dump_payload_bytes_per_instance"] > 0)
+    metadata["debug_host_summary_bundles"] = (_target_backend(metadata) in {
+        "gcu", "enflame", "npu", "ascend", "cann"
+    } and metadata["debug_full_dump_payload_bytes_per_instance"] > 0)
     if (metadata["debug_records_per_instance"] <= 0
             and metadata["debug_record_layout"] not in {
                 "selected_dynamic_timeline_v1", "gcu_first_last_timeline_v2"

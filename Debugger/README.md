@@ -463,6 +463,9 @@ change their kernel launch ABI because of the global Debugger state.
 ## Current Limitations
 
 - summary 插桩主要依赖通用 TTIR arithmetic/reduce/store。
+- On Ascend and Enflame, Level 2 derives statistics on the host for values
+  already captured in full on the device. Level 1 computes statistics on the
+  device.
 - memory address 采集使用 Debugger 专用
   `flagtree_debug.capture_memory_address` operation，需要后端提供 lowering。
 - The CANN9, Tianshu/CoreX 4.4 LLVM 22, MUSA/mthreads 4.3.5, and NVIDIA CUDA paths
