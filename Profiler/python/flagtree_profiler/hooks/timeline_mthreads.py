@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .instrumentation import InstrumentationHook
 from .timeline import TimelineAllocator
-from .timeline_metax import MetaxTimelineHook
+from .timeline_llvm import LLVMTimelineHook
 from ..timeline_metax_compile import MetaxLLVMTransform
 from ..timeline_mthreads import MthreadsTimelineTransport, plan_mthreads_storage
 
@@ -28,7 +28,7 @@ class MthreadsTimelineAllocator(TimelineAllocator):
             self.hook.timeline_pool.transport.torch.musa.current_device())
 
 
-class MthreadsTimelineHook(MetaxTimelineHook):
+class MthreadsTimelineHook(LLVMTimelineHook):
     recorder_backend = "mthreads"
     transform_class = MthreadsLLVMTransform
     transport_class = MthreadsTimelineTransport

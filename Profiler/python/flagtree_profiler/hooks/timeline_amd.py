@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 
 from .instrumentation import InstrumentationHook
-from .timeline_metax import MetaxTimelineHook
+from .timeline_llvm import LLVMTimelineHook
 from ..timeline_amd import AmdTimelineTransport, plan_amd_storage
 from ..timeline_metax_compile import MetaxLLVMTransform
 
@@ -18,7 +18,7 @@ class AmdLLVMTransform(MetaxLLVMTransform):
         super().__init__(*args, **kwargs)
 
 
-class AmdTimelineHook(MetaxTimelineHook):
+class AmdTimelineHook(LLVMTimelineHook):
     recorder_backend = "amd"
     transform_class = AmdLLVMTransform
     transport_class = AmdTimelineTransport

@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 
 from .instrumentation import InstrumentationHook
-from .timeline_metax import MetaxTimelineHook
+from .timeline_llvm import LLVMTimelineHook
 from ..timeline_metax_compile import MetaxLLVMTransform
 from ..timeline_tianshu import TianshuTimelineTransport, plan_tianshu_storage
 
@@ -14,7 +14,7 @@ class TianshuLLVMTransform(MetaxLLVMTransform):
     recorder_backend = "tianshu"
 
 
-class TianshuTimelineHook(MetaxTimelineHook):
+class TianshuTimelineHook(LLVMTimelineHook):
     recorder_backend = "tianshu"
     transform_class = TianshuLLVMTransform
     transport_class = TianshuTimelineTransport
