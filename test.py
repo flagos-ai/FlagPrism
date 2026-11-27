@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -384,6 +385,80 @@ def git_revision(path):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def check_timeline_bundle(bundle, output):
+    """Check the shared evidence of both exports from one retained capture."""
+    from flagtree.profiler.timeline_perfetto_dual import write_dual_view
+
+    write_dual_view(bundle, output)
+    scopes = json.loads((output / 'manifest.json').read_text())
+    assert scopes, 'Missing timeline scopes'
+    summary = []
+    for scope in scopes:
+        page = (output / scope['html']).read_text()
+        payload = re.search(
+            r'<script type="application/json" id="data">(.*?)</script>', page,
+            re.S)
+        assert payload, 'Missing embedded timeline'
+        capture, = json.loads(payload[1])['captures']
+        assert capture['id'] == scope['capture']
+        views = {}
+        for name, group in (('execution', 'observers'),
+                            ('pipeline', 'pipeline_observers')):
+            export = scope['files'][name]
+            contents = (output / export['path']).read_bytes()
+            assert hashlib.sha256(contents).hexdigest() == export['sha256']
+            rows = json.loads((output / export['audit']).read_text())
+            actual = {
+                row['event_id']:
+                (row['ts'], row['dur'], sorted(row['source_anchors']))
+                for row in rows
+            }
+            expected = {
+                event['id']:
+                (event['start'], event['end'] - event['start'],
+                 sorted({
+                     f"{link['file']}:{link['line']}:{link['column']}"
+                     for link in event['sources']
+                 }))
+                for track in capture[group]
+                for event in track['events']
+            }
+            assert len(actual) == len(rows) == export['events']
+            assert actual == expected and all(
+                duration >= 0 for _, duration, _ in actual.values())
+            views[name] = actual
+        assert views['execution']
+        assert all(views['pipeline'].get(key) == row
+                   for key, row in views['execution'].items())
+        stages = [
+            event for track in capture['pipeline_observers']
+            for event in track['events']
+            if event['semantic'] == 'pipeline_stage'
+        ]
+        assert len(stages) == scope['stage_count'] == len(
+            views['pipeline']) - len(views['execution'])
+        for stage in stages:
+            boundaries = stage['boundary_events']
+            assert boundaries and all(key in views['execution']
+                                      for key in boundaries)
+            start, duration, _ = views['pipeline'][stage['id']]
+            end_start, end_duration, _ = views['execution'][boundaries[-1]]
+            assert start == views['execution'][boundaries[0]][0]
+            assert start + duration == end_start + end_duration
+        summary.append(
+            dict(capture=scope['capture'],
+                 shared_events=len(views['execution']),
+                 source_events=sum(
+                     bool(row[2]) for row in views['execution'].values()),
+                 role_stages=len(stages)))
+    assert any(scope['source_events']
+               for scope in summary), 'No retained source anchors'
+    write_json(output / 'test-summary.json', {
+        'status': 'PASS',
+        'scopes': summary
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -396,6 +471,10 @@ def main():
         default=1,
         help="Concurrent workers; --jobs > 1 requires --devices (default: 1)")
     parser.add_argument("--out", type=Path, default=ROOT / "test-results")
+    parser.add_argument(
+        "--timeline-bundle",
+        type=Path,
+        help="Validate paired exports of an existing Detail capture")
     parser.add_argument("--ops",
                         help="Comma-separated operator IDs; diagnostic subset")
     parser.add_argument(
@@ -442,6 +521,10 @@ def main():
                         help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.timeline_bundle:
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        check_timeline_bundle(args.timeline_bundle, args.out / stamp)
+        return 0
     args.stages = list(dict.fromkeys(args.stages))
     if args.worker:
         if args.level is None:

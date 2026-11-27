@@ -16,6 +16,7 @@ def parse_arguments():
         usage="""
     flagtree-profiler [options] script.py [script_args] [script_options]
     flagtree-profiler [options] pytest [pytest_args] [script_options]
+    flagtree-profiler timeline-view BUNDLE --views both [-o OUTPUT]
     python -m flagtree.profiler.cli [options] script.py [script_args] [script_options]
 """,
         formatter_class=argparse.RawTextHelpFormatter)
@@ -330,6 +331,9 @@ def run_profiling(args, target_args):
 
 
 def main():
+    if sys.argv[1:2] == ['timeline-view']:
+        from .timeline_viewer import main as timeline_view
+        return timeline_view(sys.argv[2:])
     args, target_args = parse_arguments()
     run_profiling(args, target_args)
 

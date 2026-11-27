@@ -4,6 +4,23 @@
 
 FlagTree Profiler is a lightweight profiler for Triton, designed to be used for code written in Python and to invoke underlying GPU kernels. FlagTree Profiler provides insightful information about the program context, metadata, and hardware performance metrics of the GPU kernels invoked.
 
+## Source-linked timeline
+
+To open a retained Detail capture, pass its output directory to the viewer.
+
+```bash
+flagtree-profiler timeline-view BUNDLE --views both -o timeline-views
+```
+
+Open the linked HTML to navigate between captured source lines and recorded
+events. Open `execution.pftrace` or `pipeline.pftrace` in Perfetto to inspect
+individual observations or producer and consumer phases. The manifest names
+the clock and capture scope for each pair of views. With observer-local clock
+evidence, the viewer displays each observer separately. Unobserved regions
+remain gaps. A measured wait has recorded entry and exit timestamps.
+
+Omit `--views both` for a standalone HTML file.
+
 ## Installation
 
 FlagTree Profiler is maintained in the `FlagPrism` submodule and bundled into the

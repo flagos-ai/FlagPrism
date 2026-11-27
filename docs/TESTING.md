@@ -88,6 +88,15 @@ L2 默认超时 600 秒，其余阶段及普通执行补跑为 180 秒；`--time
 
 ## 专项回归
 
+用已有 Detail bundle 检查源码时间线的双视图导出：
+
+```bash
+python3 test.py --timeline-bundle BUNDLE --out test-results/timeline
+```
+
+这个入口生成 HTML 与两份 Perfetto 文件，检查导出回执的文件哈希、事件 ID、时间边界和源码锚点一致性。
+其结果对应已有捕获的离线功能检查。新设备验收仍需在候选安装环境中生成实际捕获，并用 Perfetto 或 Trace Processor 打开导出文件。
+
 `Debugger/test/` 和 `Profiler/test/` 保留编译器、协议与厂商边界测试，包括混合宽度 payload、
 L1/L2 混合级别和 TOPSPTI 暂停/恢复及会话拒绝后的重试。这些测试不依赖 FlagGems。
 旧批量算子 runner、FlagGems 样例及其专属文档已移除。
