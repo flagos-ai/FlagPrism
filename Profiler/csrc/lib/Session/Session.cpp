@@ -435,6 +435,7 @@ void isolateCannRuntimeOutputPath(VendorProfilePlan &plan, size_t sessionId) {
     root = "./flagtree_profiler_cann_profile";
   }
 
+  root = std::filesystem::absolute(root).lexically_normal().string();
   auto isolated = std::filesystem::path(root) /
                   ("flagtree_profiler_session_" + std::to_string(sessionId));
   options["aclprof_output_root"] = root;
@@ -755,8 +756,18 @@ void Session::finalize(const std::string &outputFormat) {
     metadata.config["runtime_base_host_fallback_associations"] =
         std::to_string(hostFallbackCount);
 
-    cleanupTemporaryCannOutput(vendorPlan, metadata.config,
-                               metadata.degradeReasons);
+    if (hookName == "instrumentation" &&
+        adapterOptionEnabled(vendorPlan.requested.adapterOptions,
+                             {"aclprof_output_path_temporary"}, false)) {
+      // The bundle collector copies and validates the SDK databases before
+      // deleting the temporary directory.
+      metadata.config["aclprof_output_cleanup"] =
+          "deferred_to_python_bundle_export";
+      metadata.config["aclprof_output_retained"] = "true";
+    } else {
+      cleanupTemporaryCannOutput(vendorPlan, metadata.config,
+                                 metadata.degradeReasons);
+    }
 
     data->dumpToPath(makeArtifactPath(path, ".hatchet"), "hatchet");
     if (timelineData) {
@@ -988,6 +999,16 @@ size_t SessionManager::addSession(const std::string &path,
   sessionPaths[path] = sessionId;
   sessions[sessionId] = std::move(session);
   return sessionId;
+}
+
+bool SessionManager::isActiveSessionForProfiler(
+    size_t sessionId, const std::string &profilerName) const {
+  std::shared_lock<std::shared_mutex> lock(mutex);
+  auto session = sessions.find(sessionId);
+  auto active = activeSessions.find(sessionId);
+  return session != sessions.end() && active != activeSessions.end() &&
+         active->second &&
+         toLower(session->second->profilerName) == toLower(profilerName);
 }
 
 void SessionManager::finalizeSession(size_t sessionId,
