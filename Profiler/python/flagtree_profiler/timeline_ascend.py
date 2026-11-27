@@ -1,11 +1,10 @@
 """Deferred Ascend stream transport and automatic public timeline collector."""
-import base64
-import copy
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 
-from .hooks.timeline import TimelineInstrumentationMixin, _persist
+from .hooks.timeline import DebuggerTimelineCollector, _persist
 from .timeline_events_ascend import LAYOUT, compiler_actors, retained_binary
 
 
@@ -157,7 +156,7 @@ def ascend_pending_byte_budget(record_capacity=None):
                default_physical)
 
 
-class AscendTimelineCollector(TimelineInstrumentationMixin):
+class AscendTimelineCollector(DebuggerTimelineCollector):
 
     def __init__(self, record_capacity=None):
         self._init_timeline_state(
@@ -165,120 +164,36 @@ class AscendTimelineCollector(TimelineInstrumentationMixin):
             guard_bytes=128,
             max_pending_bytes=ascend_pending_byte_budget(record_capacity))
 
-    def activate(self):
-        from flagtree.debugger import register_launch_prepare_hook
-        register_launch_prepare_hook(self.prepare_launch)
+    executable_kind = 'ascend.compiled_kernel'
+    device_type = 'npu'
 
-    def prepare_launch(self, metadata, stream, launch_metadata, kernel_args):
-        from flagtree.debugger import api
-        from .hooks.launch import _json_value
-        self.timeline_pool._check_thread()
-        actual = _json_value(api._build_launch_metadata_dict(metadata))
-        identity_object = (
-            launch_metadata.get('_flagprism_launch_identity_object')
-            if isinstance(launch_metadata, dict) else launch_metadata)
-        bridge = getattr(identity_object, '_flagprism_launch_context', None)
+    def _validate_compiled_kernel(self, actual, binary):
         _need(
-            type(bridge) is dict and bridge.get('kernel') is not None,
-            'Ascend timeline requires the actual per-launch compiled kernel')
-        kernel = bridge['kernel']
-        binary = bytes(kernel.kernel)
-        _need(
-            actual.get('hash') == kernel.hash
-            and retained_binary(actual) == binary,
+            retained_binary(actual) == binary,
             'Actual loaded binary differs from the retained SDK output')
-        grid = api._normalize_launch_grid(
-            api._materialize_launch_metadata(launch_metadata))
-        _need(grid is not None, 'Actual Ascend grid is unavailable')
-        runtime = api._infer_runtime_metadata(metadata, kernel_args)
-        runtime.update(
-            grid=grid,
+
+    def _launch_layout(self, actual):
+        fields = dict(
             record_layout=LAYOUT,
             record_plan=[],
             records_per_instance=actual['debug_records_per_instance'])
-        plan = dict(binary_id=kernel.hash,
-                    compiler_metadata=actual,
-                    runtime_metadata=runtime)
-        stride = 64 + 64 * actual['debug_record_capacity']
-        layout = plan_ascend_storage(
-            plan,
-            grid=grid,
-            scratch_size=stride,
-            alignment=64,
-            num_ctas=None,
-            max_raw_bytes=self.timeline_pool.max_pending_bytes)
-        if not layout['raw_bytes']:
-            return api.PreparedKernelLaunch(kernel_args=(0, ),
-                                            synchronize=False)
-        executable = dict(kind='ascend.compiled_kernel',
-                          binary_id=kernel.hash,
-                          binary_sha256=hashlib.sha256(binary).hexdigest(),
-                          entry_name=kernel.name)
-        transport = self.timeline_pool.transport
-        transport._prepared[kernel.hash] = kernel
-        identity = None
+        return fields, 64 + 64 * actual['debug_record_capacity'], 64
+
+    def _entry_identity(self, kernel):
+        return dict(entry_name=kernel.name)
+
+    def _launch_evidence(self, device_api, device):
+        return dict(runtime_device=dict(
+            device=device, name=device_api.get_device_name(device)))
+
+    @contextmanager
+    def _bind_executable(self, kernel):
+        prepared = self.timeline_pool.transport._prepared
+        prepared[kernel.hash] = kernel
         try:
-            identity = self.timeline_pool.prepare(
-                plan,
-                binary_id=kernel.hash,
-                function=executable,
-                grid=grid,
-                scratch_size=stride,
-                alignment=64,
-                num_ctas=None,
-                device=int(transport.torch.npu.current_device()),
-                stream=int(stream))
-            fn = getattr(kernel.src, 'fn', None)
-            snapshot = dict(binary_base64=base64.b64encode(binary).decode(),
-                            executable=executable,
-                            kernel_source=getattr(fn, 'src', None),
-                            compiler_artifacts={
-                                k: v
-                                for k, v in kernel.asm.items()
-                                if type(v) is str
-                            })
-            self._timeline_descriptors[identity] = dict(
-                launch=None,
-                metadata=dict(compiler_metadata=actual,
-                              compiled_snapshot=snapshot,
-                              runtime_device=dict(
-                                  device=int(
-                                      transport.torch.npu.current_device()),
-                                  name=transport.torch.npu.get_device_name(
-                                      transport.torch.npu.current_device()))))
-            pointer = self.timeline_pool.allocate(identity)
-            self.timeline_pool.mark_submitting(identity)
-        except BaseException as error:
-            if identity is not None:
-                try:
-                    self.timeline_pool.abort(identity)
-                except BaseException as cleanup:
-                    if hasattr(error, 'add_note'):
-                        error.add_note('Ascend owner retained: ' +
-                                       repr(cleanup))
-            raise
+            yield
         finally:
-            transport._prepared.pop(kernel.hash, None)
-
-        def submitted(error):
-            if error is not None:
-                self.timeline_pool.abort(identity)
-                return
-            association = getattr(identity_object,
-                                  '_flagprism_invocation_identity', None)
-            if (type(association) is not dict or association.get('evidence')
-                    != 'same_launch_metadata_object'
-                    or association.get('binary_id') != kernel.hash):
-                self.timeline_pool.abort(identity)
-                raise RuntimeError(
-                    'Actual Ascend launch association is unavailable')
-            self._timeline_descriptors[identity]['launch'] = copy.deepcopy(
-                association)
-            self.timeline_pool.finish_submission(identity)
-
-        return api.PreparedKernelLaunch(kernel_args=(pointer, ),
-                                        finalize=submitted,
-                                        synchronize=False)
+            prepared.pop(kernel.hash, None)
 
     def _decode_timeline_original(self, identity, directory, deadline):
         from .timeline_events_ascend import attach_ascend_timeline_export

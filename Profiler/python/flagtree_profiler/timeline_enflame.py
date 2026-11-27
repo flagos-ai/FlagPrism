@@ -4,13 +4,12 @@ The SDK owns the physical two-ring layout. This module binds actual launches
 and stream-local completion to that producer; it does not certify clocks or
 source-region boundaries, nor does it label observer brackets as engine busy.
 """
-import base64
 import copy
 import hashlib
 import json
 from pathlib import Path
 
-from .hooks.timeline import TimelineInstrumentationMixin, _persist
+from .hooks.timeline import DebuggerTimelineCollector, _persist
 
 
 def _need(condition, message):
@@ -178,7 +177,7 @@ class EnflameTimelineTransport:
         owner['resource'] = None
 
 
-class EnflameTimelineCollector(TimelineInstrumentationMixin):
+class EnflameTimelineCollector(DebuggerTimelineCollector):
 
     def __init__(self, record_capacity=None):
         from flagtree.debugger.gcu_timeline import tool_identity
@@ -219,15 +218,10 @@ class EnflameTimelineCollector(TimelineInstrumentationMixin):
         self._clock_document = evidence
         persist(directory, self._clock_file, json_bytes(evidence))
 
-    def activate(self):
-        from flagtree.debugger import register_launch_prepare_hook
-        register_launch_prepare_hook(self.prepare_launch)
+    executable_kind = 'gcu.compiled_kernel'
+    device_type = 'gcu'
 
-    def prepare_launch(self, metadata, stream, launch_metadata, kernel_args):
-        from flagtree.debugger import api
-        from .hooks.launch import _json_value
-        self.timeline_pool._check_thread()
-        actual = _json_value(api._build_launch_metadata_dict(metadata))
+    def _validate_compiled_kernel(self, actual, binary):
         _need(
             type(actual.get('debug_clock_identity_version')) is int
             and actual['debug_clock_identity_version'] == 1
@@ -241,102 +235,17 @@ class EnflameTimelineCollector(TimelineInstrumentationMixin):
                 actual.get('debug_execution_tool_identity') == tool_identity(),
                 'GCU execution cache refers to a different recorder/compiler/SDK'
             )
-        identity_object = (
-            launch_metadata.get('_flagprism_launch_identity_object')
-            if isinstance(launch_metadata, dict) else launch_metadata)
-        bridge = getattr(identity_object, '_flagprism_launch_context', None)
-        _need(
-            type(bridge) is dict and bridge.get('kernel') is not None,
-            'GCU timeline requires the actual per-launch compiled kernel')
-        kernel = bridge['kernel']
-        binary = bytes(kernel.kernel)
-        _need(kernel.hash == actual.get('hash'),
-              'GCU launch/compiler binary mismatch')
-        materialized = api._materialize_launch_metadata(launch_metadata)
-        grid = api._normalize_launch_grid(materialized)
-        _need(grid is not None, 'GCU timeline requires the actual launch grid')
-        runtime = api._infer_runtime_metadata(metadata, kernel_args)
-        runtime.update(
-            grid=grid,
+
+    def _launch_layout(self, actual):
+        fields = dict(
             record_layout=actual['debug_record_layout'],
-            records_per_instance=actual['debug_records_per_instance'],
-            record_plan=actual['debug_record_plan'])
-        plan = dict(binary_id=kernel.hash,
-                    compiler_metadata=actual,
-                    runtime_metadata=runtime)
-        stride = actual.get('debug_dynamic_slot_bytes')
-        layout = plan_enflame_storage(
-            plan,
-            grid=grid,
-            scratch_size=stride,
-            alignment=8,
-            num_ctas=None,
-            max_raw_bytes=self.timeline_pool.max_pending_bytes)
-        if not layout['raw_bytes']:
-            return api.PreparedKernelLaunch(kernel_args=(0, ),
-                                            synchronize=False)
-        executable = dict(kind='gcu.compiled_kernel',
-                          binary_id=kernel.hash,
-                          binary_sha256=hashlib.sha256(binary).hexdigest())
-        fn = getattr(kernel.src, 'fn', None)
-        snapshot = dict(binary_base64=base64.b64encode(binary).decode(),
-                        executable=executable,
-                        kernel_source=getattr(fn, 'src', None),
-                        compiler_artifacts={
-                            name: value
-                            for name, value in kernel.asm.items()
-                            if type(value) is str
-                        })
-        identity = self.timeline_pool.prepare(
-            plan,
-            binary_id=kernel.hash,
-            function=executable,
-            grid=grid,
-            scratch_size=stride,
-            alignment=8,
-            num_ctas=None,
-            device=int(
-                self.timeline_pool.transport.torch.gcu.current_device()),
-            stream=int(stream))
-        self._timeline_descriptors[identity] = dict(
-            launch=None,
-            metadata=dict(
-                compiler_metadata=actual,
-                compiled_snapshot=snapshot,
-                clock_calibration_file=self._clock_file,
-                clock_calibration_initial_sha256=self._clock_initial_sha))
-        try:
-            pointer = self.timeline_pool.allocate(identity)
-            self.timeline_pool.mark_submitting(identity)
-        except BaseException as error:
-            try:
-                self.timeline_pool.abort(identity)
-            except BaseException as cleanup:
-                if hasattr(error, 'add_note'):
-                    error.add_note('GCU timeline owner retained: ' +
-                                   repr(cleanup))
-            raise
+            record_plan=actual['debug_record_plan'],
+            records_per_instance=actual['debug_records_per_instance'])
+        return fields, actual.get('debug_dynamic_slot_bytes'), 8
 
-        def submitted(error):
-            if error is not None:
-                self.timeline_pool.abort(identity)
-                return
-            association = getattr(identity_object,
-                                  '_flagprism_invocation_identity', None)
-            if (not isinstance(association, dict)
-                    or association.get('evidence')
-                    != 'same_launch_metadata_object'
-                    or association.get('binary_id') != kernel.hash):
-                self.timeline_pool.abort(identity)
-                raise RuntimeError(
-                    'GCU timeline launch association is unavailable')
-            self._timeline_descriptors[identity]['launch'] = copy.deepcopy(
-                association)
-            self.timeline_pool.finish_submission(identity)
-
-        return api.PreparedKernelLaunch(kernel_args=(pointer, ),
-                                        finalize=submitted,
-                                        synchronize=False)
+    def _launch_evidence(self, device_api, device):
+        return dict(clock_calibration_file=self._clock_file,
+                    clock_calibration_initial_sha256=self._clock_initial_sha)
 
     def _decode_timeline_original(self, identity, directory, deadline):
         from .timeline_events_enflame import attach_enflame_timeline_export

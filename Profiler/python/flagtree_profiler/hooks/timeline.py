@@ -4,7 +4,9 @@ Raw timestamps and compiler logical facts are retained now. Clock/epoch and
 machine-boundary certification are separate gates; no ns or hardware busy is
 invented by this collector.
 """
+import base64
 import copy
+from contextlib import nullcontext
 from contextvars import ContextVar
 import hashlib
 import importlib
@@ -541,3 +543,124 @@ class TimelineInstrumentationMixin:
                                str(directory))
             raise first
         return directory
+
+
+class DebuggerTimelineCollector(TimelineInstrumentationMixin):
+    """Own and correlate launches that carry a Debugger hidden pointer."""
+
+    def activate(self):
+        from flagtree.debugger import register_launch_prepare_hook
+        register_launch_prepare_hook(self.prepare_launch)
+
+    def _bind_executable(self, kernel):
+        return nullcontext()
+
+    def prepare_launch(self, metadata, stream, launch_metadata, kernel_args):
+        from flagtree.debugger import api
+        from .launch import _json_value
+
+        pool = self.timeline_pool
+        pool._check_thread()
+        actual = _json_value(api._build_launch_metadata_dict(metadata))
+        identity_object = (
+            launch_metadata.get('_flagprism_launch_identity_object')
+            if isinstance(launch_metadata, dict) else launch_metadata)
+        bridge = getattr(identity_object, '_flagprism_launch_context', None)
+        if not isinstance(bridge, dict) or bridge.get('kernel') is None:
+            raise ValueError(
+                f'{self.executable_kind} requires the actual compiled kernel')
+        kernel = bridge['kernel']
+        binary = bytes(kernel.kernel)
+        if actual.get('hash') != kernel.hash:
+            raise ValueError(
+                f'{self.executable_kind} launch/compiler binary mismatch')
+        self._validate_compiled_kernel(actual, binary)
+        grid = api._normalize_launch_grid(
+            api._materialize_launch_metadata(launch_metadata))
+        if grid is None:
+            raise ValueError(
+                f'{self.executable_kind} requires the actual launch grid')
+
+        runtime = api._infer_runtime_metadata(metadata, kernel_args)
+        record_fields, stride, alignment = self._launch_layout(actual)
+        runtime.update(grid=grid, **record_fields)
+        plan = dict(binary_id=kernel.hash,
+                    compiler_metadata=actual,
+                    runtime_metadata=runtime)
+        storage = dict(grid=grid,
+                       scratch_size=stride,
+                       alignment=alignment,
+                       num_ctas=None)
+        layout = pool.transport.plan_storage(
+            plan, **storage, max_raw_bytes=pool.max_pending_bytes)
+        if not layout['raw_bytes']:
+            return api.PreparedKernelLaunch(kernel_args=(0, ),
+                                            synchronize=False)
+
+        device_api = getattr(pool.transport.torch, self.device_type)
+        device = int(device_api.current_device())
+        executable = dict(kind=self.executable_kind,
+                          binary_id=kernel.hash,
+                          binary_sha256=hashlib.sha256(binary).hexdigest(),
+                          **self._entry_identity(kernel))
+        snapshot = dict(
+            binary_base64=base64.b64encode(binary).decode(),
+            executable=executable,
+            kernel_source=getattr(getattr(kernel.src, 'fn', None), 'src',
+                                  None),
+            compiler_artifacts={
+                key: value
+                for key, value in kernel.asm.items() if type(value) is str
+            },
+        )
+        descriptor = dict(
+            launch=None,
+            metadata=dict(compiler_metadata=actual,
+                          compiled_snapshot=snapshot,
+                          **self._launch_evidence(device_api, device)),
+        )
+        def abort(identity, error):
+            try:
+                pool.abort(identity)
+            except BaseException as cleanup:
+                error.add_note(f'Timeline owner retained: {cleanup!r}')
+
+        with self._bind_executable(kernel):
+            identity = pool.prepare(plan,
+                                    binary_id=kernel.hash,
+                                    function=executable,
+                                    device=device,
+                                    stream=int(stream),
+                                    **storage)
+            self._timeline_descriptors[identity] = descriptor
+            try:
+                pointer = pool.allocate(identity)
+                pool.mark_submitting(identity)
+            except BaseException as error:
+                abort(identity, error)
+                raise
+
+        def submitted(error):
+            if error is not None:
+                abort(identity, error)
+                return
+            association = getattr(identity_object,
+                                  '_flagprism_invocation_identity', None)
+            if (not isinstance(association, dict)
+                    or association.get('evidence')
+                    != 'same_launch_metadata_object'
+                    or association.get('binary_id') != kernel.hash):
+                error = RuntimeError(
+                    f'{self.executable_kind} launch association is unavailable'
+                )
+                abort(identity, error)
+                raise error
+            descriptor['launch'] = copy.deepcopy(association)
+            pool.finish_submission(identity)
+
+        return api.PreparedKernelLaunch(kernel_args=(pointer, ),
+                                        finalize=submitted,
+                                        synchronize=False)
+
+    def _entry_identity(self, kernel):
+        return {}
