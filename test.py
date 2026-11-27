@@ -204,15 +204,21 @@ def check_reports(stage, tool, base, launched, level=1):
                 vendor = json.loads(
                     base.with_suffix(".vendor.json").read_text())
                 timed = [
-                    row["runtime_event"]["op_name"]
-                    for row in vendor["associations"]
+                    row["runtime_event"] for row in vendor["associations"]
                     if row["source"] == "topspti_activity"
                     and 0 < row["runtime_event"]["start_time_ns"] <
                     row["runtime_event"]["end_time_ns"]
                 ]
-                assert all(
-                    any(kernel in name for name in timed) for kernel in
-                    launched), "Missing TOPSPTI device kernel timing"
+                for kernel in set(launched):
+                    device_ns = sum(event["end_time_ns"] -
+                                    event["start_time_ns"] for event in timed
+                                    if kernel in event["op_name"])
+                    assert device_ns, "Missing TOPSPTI device kernel timing"
+                    tree_ns = sum(item["time_ns"] for item in matches
+                                  if kernel in item["name"])
+                    assert tree_ns == device_ns, (
+                        f"TOPSPTI device time differs from Hatchet for {kernel}"
+                    )
         return {"profiled_kernels": matches}
     return {}
 
