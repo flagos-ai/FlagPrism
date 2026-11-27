@@ -18,9 +18,10 @@ export LLVM_SYSPATH="$KURAMA_LLVM_DIR"
 MAX_JOBS=24 python3 -m pip install -e . --no-build-isolation --no-deps
 ```
 
-构建从 `/opt/tops/include`、`/opt/tops/lib` 和
-`/opt/tops/extras/TOPSPTI/{include,lib64}` 查找依赖。TOPSPTI 的公开 API
-链接 `libtopspti.so`，由 SDK 转发到运行时；不是直接链接内部的 `libtopspti_rt.so`。
+普通 Profiler 从 TOPS Runtime 和 TOPSPTI 的公开库加载设备活动接口。
+运行时先按动态链接器的搜索路径查找 `libtopsrt.so.1`、`libtopspti.so`，
+并支持 TOPS SDK 的标准安装布局。联合构建将 GCU recorder 安装到 Debugger
+包内，供 Detail 采集调用。
 
 FlagTree 一侧也需要配套的构建注册、GCU launcher 和编译器改动；仅更新 FlagPrism 不足以完成联合集成。
 SDK 二进制是外部构建依赖，不属于 FlagPrism 源码补丁。
@@ -101,6 +102,19 @@ flush 会同步当前 GCU 并检查 dropped records；无效时间戳或丢失�
 输出使用公共 Hatchet、timeline、meta、vendor 格式。基础 kernel 时间来自设备，
 没有 host timing fallback。此实现没有声明支持硬件性能计数器：必需但未支持的
 指标报错，可选指标记录 unsupported 原因。
+
+## Detail 时间线
+
+使用带 FlagPrism 编译和启动回调的 FlagTree 安装，在 eager 模式下执行：
+
+```bash
+flagtree-profiler --backend enflame --name profile-run --mode detail:level=2 workload.py
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
+```
+
+`detail:level=1` 输出源码关联的阶段，`detail:level=2` 输出更细的观测及可用字段。
+图中保留各 observer 的时钟范围和实际观测边界。运行时绑定缺失或当前流处于 graph
+capture 时，启动 Detail 会报错。
 
 ## 验收
 

@@ -60,6 +60,57 @@ class BaseMode:
 
 
 @dataclass(frozen=True)
+class Detail(BaseMode):
+    """Automatic source-linked observations: phases (1) or native detail (2)."""
+
+    name: str = field(default="detail", init=False)
+    level: int = 1
+    max_sites: int | None = None
+    record_capacity: int | None = None
+
+    def __post_init__(self):
+        if type(self.level) is not int or self.level not in (1, 2):
+            raise ValueError("Detail level must be integer 1 or 2")
+        for key, maximum in (("max_sites", 128), ("record_capacity", 32768)):
+            value = getattr(self, key)
+            if value is not None and (type(value) is not int
+                                      or not 1 <= value <= maximum):
+                raise ValueError(
+                    f"Detail {key} must be an integer in 1..{maximum}")
+
+    def __str__(self):
+        result = f"detail:level={self.level}"
+        for key in ("max_sites", "record_capacity"):
+            value = getattr(self, key)
+            if value is not None:
+                result += f":{key}={value}"
+        return result
+
+
+def parse_detail_mode(value):
+    """Normalize the new mode without changing any existing vendor mode."""
+    if isinstance(value, Detail):
+        return value
+    if not isinstance(value, str) or value.split(":", 1)[0] != "detail":
+        return None
+    fields = {}
+    for token in value.split(":")[1:]:
+        key, separator, number = token.partition("=")
+        if not separator or key not in {
+                "level", "max_sites", "record_capacity"
+        }:
+            raise ValueError(f"Unknown Detail mode option: {token!r}")
+        if key in fields:
+            raise ValueError(f"Repeated Detail mode option: {key}")
+        if (not number or any(c not in "0123456789" for c in number)
+                or len(number) > 5
+                or (key == "level" and number not in {"1", "2"})):
+            raise ValueError(f"Invalid Detail mode integer: {token!r}")
+        fields[key] = int(number)
+    return Detail(**fields)
+
+
+@dataclass(frozen=True)
 class PCSampling(BaseMode):
     name: str = field(default="pcsampling", init=False)
     interval: int = 1000

@@ -217,9 +217,11 @@ def worker(args):
         result["debug_level"] = args.level
     try:
         tool = None
-        if stage in ("debugger", "profiler"):
+        if stage in ("debugger", "profiler", "detail"):
             try:
-                tool = importlib.import_module(f"flagtree.{stage}")
+                tool = importlib.import_module(
+                    "flagtree.debugger" if stage ==
+                    "debugger" else "flagtree.profiler")
                 if stage == "debugger":
                     if not tool.is_available():
                         raise RuntimeError(
@@ -260,15 +262,6 @@ def worker(args):
         reference = cpu_namespace(case, torch)
         exec(compile(case["operation"], "<cpu-reference>", "exec"), reference)
         expected = to_cpu(reference["result"], torch)
-        namespace = cpu_namespace(case, torch)
-        # Preserve repeated tensor references within the input namespace.
-        moved = {}
-        for name, value in list(namespace.items()):
-            if isinstance(value, torch.Tensor):
-                if id(value) not in moved:
-                    moved[id(value)] = value.to(device)
-                namespace[name] = moved[id(value)]
-        namespace["device"] = device
         if stage == "debugger":
             tool.activate(
                 auto_collect=True,
@@ -281,7 +274,7 @@ def worker(args):
         result["operator_source"] = str(OPERATORS)
         result["launch_policy"] = "fixed_config_no_autotuning"
         base = args.result.parent / "profile"
-        session = None
+        capture_options = None
         if stage == "profiler":
             is_hcu = ".hcu." in type(triton.runtime.driver.active).__module__
             hip_profiler = "hcu" if is_hcu else "roctracer"
@@ -318,34 +311,69 @@ def worker(args):
                 opts["mode"] = (
                     f"runtime_base:runtime_host_timing_fallback=false:device_id={torch.device(device).index or 0}"
                 )
-            session = tool.start(str(base), **opts)
+            capture_options = opts
         launched = []
-        previous = triton.knobs.runtime.launch_enter_hook
+        original_hook = triton.knobs.runtime.launch_enter_hook
 
-        def observe(metadata):
-            launched.append(metadata.get()["name"])
-            if previous:
-                previous(metadata)
+        def run(capture_path, options):
+            namespace = cpu_namespace(case, torch)
+            # Each capture starts with fresh inputs and preserves tensor aliases.
+            moved = {}
+            for name, value in list(namespace.items()):
+                if isinstance(value, torch.Tensor):
+                    if id(value) not in moved:
+                        moved[id(value)] = value.to(device)
+                    namespace[name] = moved[id(value)]
+            namespace["device"] = device
+            session = tool.start(str(capture_path), **
+                                 options) if options is not None else None
+            if options is not None:
+                assert session is not None, "Profiler did not open a session"
+            capture_hook = triton.knobs.runtime.launch_enter_hook
 
-        triton.knobs.runtime.launch_enter_hook = observe
-        try:
-            namespace["result"] = operators.run(case, namespace)
-            interface.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook = previous
-            if session is not None:
-                tool.finalize(session)
-        assert (
-            launched
-        ), "No Triton launch: a native fallback or view-only op is not a pass"
-        torch.testing.assert_close(
-            to_cpu(namespace["result"], torch),
-            expected,
-            rtol=1e-3,
-            atol=1e-4,
-            equal_nan=True,
-        )
-        result.update(check_reports(stage, tool, base, launched, args.level))
+            def observe(metadata):
+                launched.append(metadata.get()["name"])
+
+            launched.clear()
+            capture_hook.add(observe)
+            try:
+                namespace["result"] = operators.run(case, namespace)
+                interface.synchronize()
+            finally:
+                capture_hook.remove(observe)
+                if session is not None:
+                    tool.finalize(session)
+            assert launched, "No Triton launch: native fallback or view-only op"
+            torch.testing.assert_close(to_cpu(namespace["result"], torch),
+                                       expected,
+                                       rtol=1e-3,
+                                       atol=1e-4,
+                                       equal_nan=True)
+
+        if stage == "detail":
+            from flagtree.profiler.flags import get_profiling_on
+
+            captures = []
+            for sequence, level in enumerate((1, 2, 1), start=1):
+                bundle = base.parent / f"detail-{sequence}-level-{level}"
+                run(
+                    bundle, {
+                        "backend": args.profiler_backend,
+                        "mode": tool.mode.Detail(level=level)
+                    })
+                assert not get_profiling_on(
+                ), "Profiler session remained active"
+                assert triton.knobs.runtime.launch_enter_hook is original_hook
+                captures.append(
+                    dict(level=level,
+                         bundle=str(bundle),
+                         scopes=check_timeline_bundle(bundle,
+                                                      bundle / "views")))
+            result["captures"] = captures
+        else:
+            run(base, capture_options)
+            result.update(
+                check_reports(stage, tool, base, launched, args.level))
         result.update(status="PASS", launched_kernels=launched)
     except Exception as error:
         result.update(error=str(error), traceback=traceback.format_exc())
@@ -457,6 +485,7 @@ def check_timeline_bundle(bundle, output):
         'status': 'PASS',
         'scopes': summary
     })
+    return summary
 
 
 def main():
@@ -486,7 +515,7 @@ def main():
     parser.add_argument(
         "--stages",
         nargs="+",
-        choices=("execute", "debugger", "profiler"),
+        choices=("execute", "debugger", "profiler", "detail"),
         default=["debugger", "profiler"],
     )
     parser.add_argument(
@@ -517,7 +546,7 @@ def main():
     parser.add_argument("--record-capacity", type=int, default=65536)
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--stage",
-                        choices=("execute", "debugger", "profiler"),
+                        choices=("execute", "debugger", "profiler", "detail"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -559,7 +588,9 @@ def main():
              for level in debug_levels] if stage == "debugger" else [stage])
     ]
     stage_tools = {
-        stage: "debugger" if stage.startswith("debugger_l") else stage
+        stage:
+        "debugger" if stage.startswith("debugger_l") else
+        ("profiler" if stage == "detail" else stage)
         for stage in args.stages
     }
     requested = ([s.strip() for s in args.ops.split(",")
@@ -678,8 +709,10 @@ def main():
                 [
                     sys.executable,
                     "-c",
-                    "import importlib.util; print(bool(importlib.util.find_spec('flagtree') and importlib.util.find_spec('flagtree."
-                    + stage_tools[stage] + "')))",
+                    "import importlib.util, sys; "
+                    "sys.exit(0 if importlib.util.find_spec('flagtree') and "
+                    "importlib.util.find_spec(sys.argv[1]) else 1)",
+                    "flagtree." + stage_tools[stage],
                 ],
                 capture_output=True,
                 text=True,
@@ -688,8 +721,9 @@ def main():
         except subprocess.TimeoutExpired:
             unavailable_stages[stage] = "Instrumentation preflight timed out"
             continue
-        if probe.returncode != 0 or probe.stdout.strip() != "True":
-            detail = (probe.stderr or probe.stdout).strip()
+        if probe.returncode != 0:
+            detail = (probe.stderr
+                      or probe.stdout).strip() or "module not found"
             unavailable_stages[stage] = (
                 f"flagtree.{stage_tools[stage]} preflight failed: {detail}")
     results = []

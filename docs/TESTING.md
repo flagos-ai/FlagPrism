@@ -60,6 +60,7 @@ L2 的全面内容精度、地址语义、协议 ABI 等边界另有专项回归
 python3 test.py --stages debugger             # L1 和 L2
 python3 test.py --stages debugger --level 2   # 仅 L2
 python3 test.py --stages profiler
+python3 test.py --stages detail --ops sum,softmax,addmm --min-ops 3
 python3 test.py --stages execute
 python3 test.py --devices 0,1,2,3 --jobs 4
 python3 test.py --torch-extension torch_gcu --profiler-backend enflame
@@ -87,6 +88,11 @@ L2 默认超时 600 秒，其余阶段及普通执行补跑为 180 秒；`--time
 `passed_api_ids` / `passed_operator_families` 包含按政策放行的 WARNING；实际采集成功请查看 PASS 数量。
 
 ## 专项回归
+
+`--stages detail` 在同一进程中依次运行 Detail 1→2→1。每次重新生成固定输入，
+验证实际 Triton launch 和 CPU 参考结果，检查会话退出并从各自的捕获生成 HTML
+与两份 Perfetto 文件。验收已生成的 `.pftrace` 时，可用 Perfetto UI 或 Trace Processor
+打开，检查视图和来源对应关系。
 
 用已有 Detail bundle 检查源码时间线的双视图导出：
 

@@ -6,10 +6,33 @@ FlagTree Profiler is a lightweight profiler for Triton, designed to be used for 
 
 ## Source-linked timeline
 
-To open a retained Detail capture, pass its output directory to the viewer.
+Use Detail level 1 for source-linked phases or level 2 for finer observations
+and available operation fields. Run a Triton workload with the CLI or use the
+same mode in Python.
 
 ```bash
-flagtree-profiler timeline-view BUNDLE --views both -o timeline-views
+flagtree-profiler --name profile-run --mode detail:level=2 workload.py
+```
+
+```python
+from flagtree import profiler
+
+session = profiler.start("profile-run", mode=profiler.mode.Detail(level=2))
+try:
+    run_kernel()
+finally:
+    profiler.finalize(session)
+```
+
+Detail writes a new capture directory. Use a fresh path for each capture.
+Detail relies on the backend's compiler and runtime integration, and
+supported observation scopes and fields vary by backend.
+On NVIDIA, both levels capture the full thread block for each selected CTA
+using the block dimensions from the compiled kernel.
+Pass the capture directory to the viewer.
+
+```bash
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
 ```
 
 Open the linked HTML to navigate between captured source lines and recorded

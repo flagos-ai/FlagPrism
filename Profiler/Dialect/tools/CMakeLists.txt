@@ -14,8 +14,18 @@ function(flagprism_add_recorder name source)
     target_compile_options(flagprism-${name} PRIVATE
       $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fno-rtti>)
   endif()
-  target_link_libraries(flagprism-${name} PRIVATE
-    LLVMIRReader LLVMTransformUtils LLVMAnalysis LLVMCore LLVMSupport)
+  if(TARGET LLVMCore)
+    target_link_libraries(flagprism-${name} PRIVATE
+      LLVMIRReader LLVMTransformUtils LLVMAnalysis LLVMCore LLVMSupport)
+  elseif(TARGET LLVM)
+    target_link_libraries(flagprism-${name} PRIVATE LLVM)
+  else()
+    # Some vendor SDKs ship only a monolithic library and export no targets.
+    find_library(flagprism_llvm_shared NAMES LLVM
+      PATHS ${LLVM_LIBRARY_DIRS} "${LLVM_INSTALL_PREFIX}/lib"
+      NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(flagprism-${name} PRIVATE "${flagprism_llvm_shared}")
+  endif()
   set_target_properties(flagprism-${name} PROPERTIES OUTPUT_NAME "${name}")
   if(FLAGPRISM_PYTHON_DIR)
     set_target_properties(flagprism-${name} PROPERTIES

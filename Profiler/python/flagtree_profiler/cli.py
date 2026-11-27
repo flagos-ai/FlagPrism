@@ -1,12 +1,56 @@
 import argparse
+import importlib
+import json
 import sys
 import os
 from pathlib import Path
-from .profile import start, finalize, _select_backend
+from .profile import start, finalize, _select_backend, _detail_settings, _timeline_site_budget
 from .flags import set_command_line
+from .mode import parse_detail_mode
 from .mthreads import (DEFAULT_MCU_SECTIONS, MCU_INTEGRATION_ENABLED,
                        merge_mcu_vendor_artifact, run_mcu_profile)
 from .tianshu import merge_ixkn_vendor_artifact, run_ixkn_profile
+
+
+def _nonnegative_device(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(
+            "device must be a nonnegative integer")
+    return number
+
+
+def _set_runtime_device(backend, device):
+    """Select the application runtime device before a collector is started."""
+    if device is None:
+        return
+    if type(device) is not int or device < 0:
+        raise ValueError("device must be a nonnegative integer")
+    runtimes = {
+        'cann': ('torch_npu', 'npu'),
+        'enflame': ('torch_gcu', 'gcu'),
+        'gcu': ('torch_gcu', 'gcu'),
+        'tops': ('torch_gcu', 'gcu'),
+        'metax': (None, 'cuda'),
+        'maca': (None, 'cuda'),
+        'nvidia': (None, 'cuda'),
+        'cuda': (None, 'cuda'),
+        'instrumentation': (None, 'cuda'),
+        'cupti': (None, 'cuda'),
+        'cupti_pcsampling': (None, 'cuda'),
+        'roctracer': (None, 'cuda'),
+        'hcu': (None, 'cuda'),
+        'hygon': (None, 'cuda'),
+    }
+    if backend not in runtimes:
+        raise ValueError(
+            f"--device runtime selection is unavailable for {backend!r}; select the device before using the session API"
+        )
+    extension, runtime = runtimes[backend]
+    torch = importlib.import_module('torch')
+    if extension:
+        importlib.import_module(extension)
+    getattr(torch, runtime).set_device(device)
 
 
 def parse_arguments():
@@ -55,6 +99,13 @@ def parse_arguments():
             "gcu",
             "tops"
         ])
+    parser.add_argument(
+        "--device",
+        type=_nonnegative_device,
+        default=None,
+        help=
+        "Application runtime device selected before collection; use the same device in the application"
+    )
     parser.add_argument("-c",
                         "--context",
                         type=str,
@@ -64,7 +115,7 @@ def parse_arguments():
     parser.add_argument("-m",
                         "--mode",
                         type=str,
-                        help="Profiling mode",
+                        help="Vendor mode or detail:level=1 / detail:level=2",
                         default=None)
     parser.add_argument("-d",
                         "--data",
@@ -78,6 +129,43 @@ def parse_arguments():
                         help="Profiling hook",
                         default=None,
                         choices=["triton", "instrumentation"])
+    parser.add_argument(
+        "--counters",
+        action="store_true",
+        help=
+        "Enable external hardware counters (TCU on Enflame or msprof on Ascend; off by default)"
+    )
+    parser.add_argument("--counter-metrics", default=None)
+    parser.add_argument(
+        "--compile-timeout",
+        type=int,
+        default=120,
+        help="Automatic CLI compile phase deadline in seconds (1..300)")
+    parser.add_argument(
+        "--export-timeout",
+        type=int,
+        default=60,
+        help="Automatic CLI export phase deadline in seconds (1..60)")
+    parser.add_argument(
+        "--detail",
+        choices=("auto", "timeline"),
+        default=None,
+        help="Automatically select source-linked internal observations")
+    parser.add_argument(
+        "--timeline-max-sites",
+        type=int,
+        default=None,
+        help=
+        "Timeline logical site budget (1..128, default 8); required async sites are additional"
+    )
+    parser.add_argument(
+        "--observation-request",
+        help="JSON file describing a typed detailed observation request")
+    parser.add_argument("--replay-mode",
+                        choices=("none", "application", "independent"),
+                        default="none")
+    parser.add_argument("--metadata",
+                        help="Workload/environment JSON metadata")
     parser.add_argument(
         "--rocprof",
         action="store_true",
@@ -160,6 +248,9 @@ def execute_as_main(script, args):
 
 
 def do_setup_and_execute(target_args):
+    from ._deadline import phase
+
+    phase("application")
     # Set the command line mode to avoid any `start` calls in the script.
     set_command_line()
 
@@ -167,14 +258,29 @@ def do_setup_and_execute(target_args):
     script_args = target_args[1:] if len(target_args) > 1 else []
     if is_pytest(script):
         import pytest
-        pytest.main(script_args)
+        status = pytest.main(script_args)
+        if status:
+            raise SystemExit(status)
     else:
         execute_as_main(script, script_args)
 
 
 def run_profiling(args, target_args):
-    backend = args.backend if args.backend else _select_backend()
+    _, detail, sites, _ = _detail_settings(args.mode, args.detail,
+                                           args.timeline_max_sites, None,
+                                           args.observation_request)
+    _timeline_site_budget(detail, sites)
+    backend = args.backend or _select_backend()
+    external_wrapper = args.rocprof or getattr(args, "mcu", False) or args.ixkn
+    if (detail is not None or args.observation_request) and external_wrapper:
+        raise ValueError("Detail and observations require in-process capture")
+    if not external_wrapper and (detail is not None or args.observation_request
+                                 or args.counters or args.metadata):
+        from ._capture import INTERNAL_ENV, run_capture
 
+        if not os.environ.get(INTERNAL_ENV):
+            args.backend = backend
+            return run_capture(args, target_args, run_profiling)
     if getattr(args, "rocprof", False):
         if backend not in {"hcu", "hygon"}:
             raise ValueError("--rocprof is only valid with the hcu backend")
@@ -316,18 +422,25 @@ def run_profiling(args, target_args):
             raise SystemExit(result.returncode)
         return
 
-    start(
+    _set_runtime_device(backend, args.device)
+    request = (json.loads(Path(args.observation_request).read_text())
+               if args.observation_request else None)
+    session = start(
         args.name,
         context=args.context,
         data=args.data,
         backend=backend,
         mode=args.mode,
         hook=args.hook,
+        detail=args.detail,
+        timeline_max_sites=args.timeline_max_sites,
+        observation_request=request,
     )
 
-    do_setup_and_execute(target_args)
-
-    finalize()
+    try:
+        do_setup_and_execute(target_args)
+    finally:
+        finalize(session)
 
 
 def main():
@@ -335,7 +448,23 @@ def main():
         from .timeline_viewer import main as timeline_view
         return timeline_view(sys.argv[2:])
     args, target_args = parse_arguments()
-    run_profiling(args, target_args)
+    if not target_args:
+        raise SystemExit("Provide a Python script or pytest target")
+    if parse_detail_mode(args.mode) is None and args.detail is None:
+        return run_profiling(args, target_args)
+    from ._deadline import WORKER, bind_worker, supervise, worker_command, _restore_phase
+
+    if os.environ.get(WORKER) != '1':
+        raise SystemExit(
+            supervise(worker_command(__package__ + '.cli', sys.argv[1:]),
+                      compile_seconds=args.compile_timeout,
+                      export_seconds=args.export_timeout,
+                      require_capture=True))
+    bind_worker()
+    try:
+        return run_profiling(args, target_args)
+    finally:
+        _restore_phase('export')
 
 
 if __name__ == "__main__":
