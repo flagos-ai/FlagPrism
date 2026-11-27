@@ -96,6 +96,8 @@ def prepare(event):
                 'Ascend detailed observations require a built late LLVM pass and compiler capture directory'
             )
         return
+    if not requested and not destination:
+        return
     if not plugin or not destination:
         raise ValueError(
             'Ascend late compiler capture requires plugin and capture directory'
