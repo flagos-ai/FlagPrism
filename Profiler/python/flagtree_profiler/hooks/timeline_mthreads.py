@@ -5,9 +5,8 @@ import hashlib
 import math
 from pathlib import Path
 
-from .instrumentation import InstrumentationHook
 from .timeline import TimelineAllocator
-from .timeline_llvm import LLVMTimelineHook
+from .timeline_llvm import LLVMTimelineHook, _replace
 from ..timeline_metax_compile import MetaxLLVMTransform
 from ..timeline_mthreads import MthreadsTimelineTransport, plan_mthreads_storage
 
@@ -72,61 +71,22 @@ class MthreadsTimelineHook(LLVMTimelineHook):
             digest.update(hashlib.sha256(Path(item).read_bytes()).digest())
         return digest.hexdigest()
 
-    def activate(self):
-        from triton import knobs
+    install_profile_allocator = False
+
+    def _install_host(self, stack, mode, activation):
         from triton.backends.mthreads.compiler import MUSABackend
         from triton.backends.mthreads.driver import MusaLauncher
-        from triton.runtime.jit import JITFunction
-        from ..flags import set_instrumentation_on
 
-        if InstrumentationHook.active_count:
-            raise RuntimeError("Another instrumentation backend is active")
         if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 1:
             raise RuntimeError(
                 "MUSA Detail needs the FlagPrism profile scratch launcher")
-        self._timeline_cache_key = self._timeline_fingerprint()
-        previous_stages = knobs.runtime.add_stages_inspection_hook
-        previous_mode = knobs.compilation.instrumentation_mode
-        previous_run = JITFunction.run
+        self._install_llvm_stage(
+            stack,
+            mode,
+            activation,
+            lambda backend: isinstance(backend, MUSABackend),
+            cache_token=self._timeline_cache_key)
         previous_launch = MusaLauncher.__call__
-        mode = "flagprism_mthreads_timeline_v1:" + self._timeline_cache_key
-        activation = {"enabled": True}
-
-        def stages_hook(backend=None,
-                        stages=None,
-                        options=None,
-                        language=None,
-                        capability=None):
-            if backend is None:
-                key, digest = previous_stages(
-                ) if previous_stages is not None else ("", "")
-                identity = hashlib.sha256(
-                    (str(digest) +
-                     self._timeline_cache_key).encode()).hexdigest()
-                return f"{key}:flagprism_mthreads", identity
-            if previous_stages is not None:
-                previous_stages(backend, stages, options, language, capability)
-            if not activation["enabled"] or not isinstance(
-                    backend, MUSABackend):
-                return
-            ordinary = stages["llir"]
-
-            def instrument(src, metadata):
-                return self._late_transform(ordinary(src, metadata), metadata)
-
-            stages["llir"] = instrument
-
-        @functools.wraps(previous_run)
-        def run(jit, *args, **kwargs):
-            if not activation["enabled"]:
-                return previous_run(jit, *args, **kwargs)
-            self.timeline_pool._check_thread()
-            kwargs["instrumentation_mode"] = mode
-            try:
-                return previous_run(jit, *args, **kwargs)
-            except BaseException as error:
-                self._timeline_abort(error)
-                raise
 
         @functools.wraps(previous_launch)
         def launch(launcher, x, y, z, stream, function, *args, **kwargs):
@@ -151,39 +111,4 @@ class MthreadsTimelineHook(LLVMTimelineHook):
             finally:
                 launcher._set_profile_scratch(0)
 
-        self._mthreads_restore = (activation, previous_stages, previous_mode,
-                                  previous_run, previous_launch, stages_hook,
-                                  mode, run, launch)
-        self._activated = True
-        InstrumentationHook.active_count += 1
-        try:
-            knobs.runtime.add_stages_inspection_hook = stages_hook
-            knobs.compilation.instrumentation_mode = mode
-            JITFunction.run = run
-            MusaLauncher.__call__ = launch
-            set_instrumentation_on()
-        except BaseException:
-            self.deactivate()
-            raise
-
-    def deactivate(self):
-        from triton import knobs
-        from triton.backends.mthreads.driver import MusaLauncher
-        from triton.runtime.jit import JITFunction
-        from ..flags import set_instrumentation_off
-
-        if not self._activated:
-            return
-        activation, stages, mode, run, launch, new_stages, new_mode, new_run, new_launch = self._mthreads_restore
-        activation["enabled"] = False
-        self._activated = False
-        if knobs.runtime.add_stages_inspection_hook is new_stages:
-            knobs.runtime.add_stages_inspection_hook = stages
-        if knobs.compilation.instrumentation_mode == new_mode:
-            knobs.compilation.instrumentation_mode = mode
-        if JITFunction.run is new_run:
-            JITFunction.run = run
-        if MusaLauncher.__call__ is new_launch:
-            MusaLauncher.__call__ = launch
-        InstrumentationHook.active_count -= 1
-        set_instrumentation_off()
+        _replace(stack, MusaLauncher, '__call__', launch)

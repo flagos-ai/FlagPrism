@@ -1,10 +1,9 @@
 """HCU v2 through existing compiler-stage and launch callbacks; no SDK source edits."""
 
-import functools
 import hashlib
 import json
 from pathlib import Path
-from .timeline_llvm import LLVMTimelineHook, _replace
+from .timeline_llvm import LLVMTimelineHook
 from ..timeline_hcu import HcuTimelineTransport, plan_hcu_storage
 from ..timeline_hcu_compile import HcuLLVMTransform
 
@@ -63,51 +62,9 @@ class HcuTimelineHook(LLVMTimelineHook):
             ).encode()).hexdigest()
 
     def _install_host(self, stack, mode, activation):
-        from triton import knobs
         from triton.backends.hcu.driver import HIPLauncher
-        from flagtree.debugger.compiler import get_instrumentation_mode, set_instrumentation_mode
 
-        previous_stages = knobs.runtime.add_stages_inspection_hook
-        previous_mode = knobs.compilation.instrumentation_mode
-        previous_debugger_mode = get_instrumentation_mode()
-        previous_launcher = HIPLauncher.__call__
-
-        def stages_hook(backend, stages, options, language, capability):
-            if previous_stages is not None:
-                previous_stages(backend, stages, options, language, capability)
-            if activation['enabled'] and '.hcu.' in type(backend).__module__:
-                ordinary = stages['llir']
-
-                def llir(source, metadata):
-                    return self._late_transform(ordinary(source, metadata),
-                                                metadata)
-
-                stages['llir'] = llir
-
-        @functools.wraps(previous_launcher)
-        def launch(launcher, grid_x, grid_y, grid_z, stream, function, *args):
-            if activation['enabled'] and getattr(
-                    launcher.metadata, 'flagprism_late_manifest', None):
-                self.allocator.validate_launch(
-                    function=function,
-                    grid=(grid_x, grid_y, grid_z),
-                    scratch_size=launcher.profile_scratch_size,
-                    alignment=launcher.profile_scratch_align,
-                    num_ctas=launcher.metadata.num_ctas,
-                    stream=stream,
-                )
-            return previous_launcher(launcher, grid_x, grid_y, grid_z, stream,
-                                     function, *args)
-
-        def restore_mode():
-            if knobs.compilation.instrumentation_mode == mode:
-                knobs.compilation.instrumentation_mode = previous_mode
-            if get_instrumentation_mode() == mode:
-                set_instrumentation_mode(previous_debugger_mode)
-
-        # The host reads the public knob before applying JIT kwargs.
-        knobs.compilation.instrumentation_mode = mode
-        stack.callback(restore_mode)
-        _replace(stack, knobs.runtime, 'add_stages_inspection_hook',
-                 stages_hook)
-        _replace(stack, HIPLauncher, '__call__', launch)
+        self._install_llvm_stage(
+            stack, mode, activation,
+            lambda backend: '.hcu.' in type(backend).__module__)
+        self._install_scratch_admission(stack, activation, HIPLauncher)

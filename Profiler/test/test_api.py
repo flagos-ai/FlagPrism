@@ -362,3 +362,48 @@ def test_detail_rejects_unknown_hip_driver():
     with pytest.raises(ValueError, match="cannot select a recorder"):
         select_detail_backend(SimpleNamespace(backend="hip"), object(), None,
                               public=True)
+
+
+def test_detail_activation_restores_prior_state():
+    from flagtree.profiler.hooks.timeline_llvm import LLVMTimelineHook, _replace
+    from triton.runtime import _allocation
+    from triton.runtime.jit import JITFunction
+
+    original_run = JITFunction.run
+    original_allocator = _allocation._profile_allocator.get()
+    original_count = InstrumentationHook.active_count
+    host = SimpleNamespace(callback=object())
+    original_callback = host.callback
+
+    class Hook(LLVMTimelineHook):
+        recorder_backend = "test"
+
+        def _timeline_fingerprint(self):
+            return "test-identity"
+
+        def _install_host(self, stack, mode, activation):
+            _replace(stack, host, "callback", self)
+            if self.fail:
+                raise RuntimeError("failed after installing callback")
+
+    hook = object.__new__(Hook)
+    hook._activated = False
+    hook.allocator = lambda *args: None
+    hook.fail = True
+    with pytest.raises(RuntimeError, match="failed after installing callback"):
+        hook.activate()
+    assert host.callback is original_callback
+    assert JITFunction.run is original_run
+    assert _allocation._profile_allocator.get() is original_allocator
+    assert InstrumentationHook.active_count == original_count
+
+    hook.fail = False
+    for _ in range(2):
+        hook.activate()
+        assert host.callback is hook
+        assert _allocation._profile_allocator.get() is hook.allocator
+        hook.deactivate()
+        assert host.callback is original_callback
+        assert JITFunction.run is original_run
+        assert _allocation._profile_allocator.get() is original_allocator
+        assert InstrumentationHook.active_count == original_count

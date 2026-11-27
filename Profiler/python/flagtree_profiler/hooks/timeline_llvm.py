@@ -21,6 +21,7 @@ def _replace(stack, obj, name, value):
 
 
 class LLVMTimelineHook(LateTimelineHook):
+    install_profile_allocator = True
 
     def __init__(self, mode_obj, *, observation_plan, staging_base):
         from ..mode import Default
@@ -102,8 +103,9 @@ class LLVMTimelineHook(LateTimelineHook):
 
         with ExitStack() as stack:
             self._install_host(stack, mode, activation)
-            _allocation.set_profile_allocator(self.allocator)
-            stack.callback(restore_allocator)
+            if self.install_profile_allocator:
+                _allocation.set_profile_allocator(self.allocator)
+                stack.callback(restore_allocator)
             _replace(stack, JITFunction, 'run', run)
             set_instrumentation_on()
             self._host_hooks = stack.pop_all()
@@ -123,6 +125,74 @@ class LLVMTimelineHook(LateTimelineHook):
         finally:
             InstrumentationHook.active_count -= 1
             set_instrumentation_off()
+
+    def _install_llvm_stage(self,
+                            stack,
+                            mode,
+                            activation,
+                            matches,
+                            *,
+                            cache_token=None):
+        from triton import knobs
+        from flagtree.debugger.compiler import get_instrumentation_mode, set_instrumentation_mode
+
+        previous_stages = knobs.runtime.add_stages_inspection_hook
+        previous_mode = knobs.compilation.instrumentation_mode
+        previous_debugger_mode = get_instrumentation_mode()
+
+        def stages_hook(backend=None,
+                        stages=None,
+                        options=None,
+                        language=None,
+                        capability=None):
+            if backend is None:
+                key, prior = previous_stages() if previous_stages else ('', '')
+                if cache_token is None or not activation['enabled']:
+                    return key, prior
+                digest = hashlib.sha256(
+                    (str(prior) + cache_token).encode()).hexdigest()
+                return f'{key}:flagprism_{self.recorder_backend}', digest
+            if previous_stages is not None:
+                previous_stages(backend, stages, options, language, capability)
+            if activation['enabled'] and matches(backend):
+                ordinary = stages['llir']
+
+                def llir(source, metadata):
+                    return self._late_transform(ordinary(source, metadata),
+                                                metadata)
+
+                stages['llir'] = llir
+
+        def restore_mode():
+            if knobs.compilation.instrumentation_mode == mode:
+                knobs.compilation.instrumentation_mode = previous_mode
+            if get_instrumentation_mode() == mode:
+                set_instrumentation_mode(previous_debugger_mode)
+
+        knobs.compilation.instrumentation_mode = mode
+        stack.callback(restore_mode)
+        _replace(stack, knobs.runtime, 'add_stages_inspection_hook',
+                 stages_hook)
+
+    def _install_scratch_admission(self, stack, activation, launcher_type):
+        previous_launch = launcher_type.__call__
+
+        @functools.wraps(previous_launch)
+        def launch(launcher, grid_x, grid_y, grid_z, stream, function, *args):
+            if activation['enabled'] and getattr(
+                    launcher.metadata, 'flagprism_late_manifest', None):
+                self.allocator.validate_launch(
+                    function=function,
+                    grid=(grid_x, grid_y, grid_z),
+                    scratch_size=launcher.profile_scratch_size,
+                    alignment=launcher.profile_scratch_align,
+                    num_ctas=launcher.metadata.num_ctas,
+                    stream=stream,
+                )
+            return previous_launch(launcher, grid_x, grid_y, grid_z, stream,
+                                   function, *args)
+
+        _replace(stack, launcher_type, '__call__', launch)
 
     def _decode_timeline_original(self, identity, directory, deadline):
         from ..timeline_capture_store import load_capture
