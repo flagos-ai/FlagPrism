@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -59,10 +60,8 @@ const char *getDriverKindName(TransferDriverKind driverKind) {
     return "musa";
   case TransferDriverKind::CUDA:
     return "cuda";
-  // FlagPrism：MACA diagnostics.
   case TransferDriverKind::MACA:
     return "maca";
-    // FlagPrism end
   }
   return "unknown";
 }
@@ -104,7 +103,7 @@ throwUnavailableBackend(const RuntimeBackendAdapter &adapter) {
     message += recent;
     message += "\"";
   }
-  failRuntime(message);
+  throw std::runtime_error(message);
 }
 
 void checkAcl(aclError error, const char *call) {
@@ -115,6 +114,18 @@ void checkAcl(aclError error, const char *call) {
 
 aclrtStream toAclrtStream(uint64_t streamHandle) {
   return reinterpret_cast<aclrtStream>(streamHandle);
+}
+
+void requireCannEager(uint64_t streamHandle) {
+  aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  aclmdlRI model = nullptr;
+  checkAcl(aclmdlRICaptureGetInfo(toAclrtStream(streamHandle), &status, &model),
+           "aclmdlRICaptureGetInfo (before debugger allocation)");
+  if (status != ACL_MODEL_RI_CAPTURE_STATUS_NONE)
+    throw std::runtime_error(
+        "FlagPrism Ascend detailed profiling supports eager launches only; "
+        "NPU graph capture is unsupported (SDK capture status=" +
+        std::to_string(static_cast<int>(status)) + ")");
 }
 #endif
 
@@ -234,6 +245,18 @@ public:
     check(streamSynchronize_(toStream(stream)), "topsStreamSynchronize");
   }
 
+  void requireEager(uint64_t stream) const override {
+    if (!streamIsCapturing_)
+      failRuntime("TOPS runtime cannot verify stream capture state");
+    int status = 0;
+    check(streamIsCapturing_(toStream(stream), &status),
+          "topsStreamIsCapturing (before debugger allocation)");
+    if (status != 0)
+      failRuntime(
+          "Enflame debugger requires an eager launch; TOPS capture status=" +
+          std::to_string(status));
+  }
+
 private:
   using GetDeviceCount = topsError_t (*)(int *);
   using SetDevice = topsError_t (*)(int);
@@ -247,6 +270,9 @@ private:
   using MemcpyAsync = topsError_t (*)(void *, const void *, size_t,
                                       topsMemcpyKind, topsStream_t);
   using StreamSynchronize = topsError_t (*)(topsStream_t);
+  // Capture status is an int-sized SDK enum. The bundled headers predate
+  // this optional query; resolve it from the same runtime as memory transfers.
+  using StreamIsCapturing = topsError_t (*)(topsStream_t, int *);
   using GetErrorString = const char *(*)(topsError_t);
 
   template <typename Function>
@@ -301,6 +327,8 @@ private:
     streamSynchronize_ =
         loadSymbol<StreamSynchronize>({"topsStreamSynchronize"});
     getErrorString_ = loadSymbol<GetErrorString>({"topsGetErrorString"});
+    streamIsCapturing_ =
+        loadSymbol<StreamIsCapturing>({"topsStreamIsCapturing"});
 
     loaded_ = getDeviceCount_ && setDevice_ && malloc_ && free_ &&
               hostMalloc_ && hostFree_ && memset_ && memsetAsync_ && memcpy_ &&
@@ -350,6 +378,7 @@ private:
   Memcpy memcpy_ = nullptr;
   MemcpyAsync memcpyAsync_ = nullptr;
   StreamSynchronize streamSynchronize_ = nullptr;
+  StreamIsCapturing streamIsCapturing_ = nullptr;
   GetErrorString getErrorString_ = nullptr;
 };
 #endif
@@ -1212,15 +1241,31 @@ private:
 };
 
 struct BackendTransferAllocation {
+  void *deviceAllocation = nullptr;
+  void *hostAllocation = nullptr;
   void *deviceBuffer = nullptr;
   void *hostBuffer = nullptr;
   size_t bytes = 0;
+  size_t physicalBytes = 0;
+  size_t guardBytesPerSide = 0;
+  std::exception_ptr releaseFailure;
   bool asyncExportPending = false;
   bool asyncCopySubmitted = false;
 };
 
 void synthesizeExportHeader(const DebugLaunchContext &ctx,
                             BackendTransferAllocation &allocation) {
+  if ((ctx.runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+       (ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+        ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v5")) ||
+      ctx.runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+      ctx.runtimeMetadata.recordLayout == "selected_dynamic_timeline_v1" ||
+      ctx.runtimeMetadata.recordLayout == "gcu_site_census_v1" ||
+      ctx.runtimeMetadata.recordLayout == "ascend_actor_dynamic_v1" ||
+      ctx.runtimeMetadata.recordLayout == "ascend_source_census_v1" ||
+      (ctx.runtimeMetadata.recordLayout == "ascend_source_census_v2" ||
+       ctx.runtimeMetadata.recordLayout == "ascend_source_census_v3"))
+    return; // The actual writer publishes its own counts, including overflow.
   if (!ctx.runtimeMetadata.hasLaunchGrid ||
       ctx.runtimeMetadata.recordsPerInstance == 0 || !allocation.hostBuffer ||
       allocation.bytes < sizeof(RingBufferHeader)) {
@@ -1252,10 +1297,52 @@ public:
   DebugLaunchContext
   prepare(const BufferMeta &meta, const DebugBufferPlan &plan,
           const DebugRuntimeMetadata &runtimeMetadata) override {
+    // Reject incompatible driver/metadata combinations before probing an SDK
+    // or allocating any storage. This is a caller error, not an abort
+    // condition.
+    if ((options_.driverKind == TransferDriverKind::CANN &&
+         meta.backendKind != BackendKind::CANN) ||
+        (options_.driverKind == TransferDriverKind::TOPS &&
+         meta.backendKind != BackendKind::ENFLAME) ||
+        (options_.driverKind == TransferDriverKind::COREX &&
+         meta.backendKind != BackendKind::TIANSHU) ||
+        (options_.driverKind == TransferDriverKind::MUSA &&
+         meta.backendKind != BackendKind::MUSA))
+      throw std::invalid_argument(
+          "Transfer driver and BufferMeta.backendKind mismatch");
+    const bool firstLast =
+        runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+        (runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+         (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+          runtimeMetadata.recordLayout == "gcu_execution_phase_v5"));
+    uint64_t programCount = 0;
+    if (firstLast) {
+      programCount = saturatingMul(
+          saturatingMul(runtimeMetadata.gridX, runtimeMetadata.gridY),
+          runtimeMetadata.gridZ);
+      if (meta.backendKind != BackendKind::ENFLAME ||
+          !runtimeMetadata.hasLaunchGrid || !programCount ||
+          programCount > std::numeric_limits<int32_t>::max() ||
+          !plan.recordCapacity || plan.recordCapacity > 16384 ||
+          plan.recordSize !=
+              ((runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+                (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+                 runtimeMetadata.recordLayout == "gcu_execution_phase_v5"))
+                   ? ((runtimeMetadata.recordLayout ==
+                           "gcu_execution_phase_v4" ||
+                       runtimeMetadata.recordLayout == "gcu_execution_phase_v5")
+                          ? 48
+                          : 128)
+                   : 64) ||
+          plan.payloadBytes)
+        throw std::invalid_argument(
+            "Invalid GCU first/last storage geometry or ABI");
+    }
     // Enflame full-payload lowering elides per-record bounds masks. Enforce
     // its precondition here too, so native callers share the Python guard.
     if (meta.backendKind == BackendKind::ENFLAME && plan.payloadBytes) {
-      if (!runtimeMetadata.hasLaunchGrid || !runtimeMetadata.recordsPerInstance)
+      if (runtimeMetadata.recordLayout == "selected_dynamic_timeline_v1" ||
+          !runtimeMetadata.hasLaunchGrid || !runtimeMetadata.recordsPerInstance)
         throw std::invalid_argument(
             "Enflame full dump requires launch grid and record count");
       uint64_t slots =
@@ -1273,6 +1360,25 @@ public:
         throw std::invalid_argument(
             "Enflame full dump buffer must fit 32-bit payload offsets");
     }
+    if ((options_.driverKind == TransferDriverKind::CANN ||
+         options_.driverKind == TransferDriverKind::TOPS) &&
+        (!adapter_ || !adapter_->isAvailable()))
+      throw std::runtime_error(std::string("FlagPrism ") +
+                               (options_.driverKind == TransferDriverKind::CANN
+                                    ? "CANN"
+                                    : "Enflame") +
+                               " debugger runtime is unavailable in this build "
+                               "or has no usable device; "
+                               "install a runtime built with the corresponding "
+                               "SDK before preparing a launch");
+#if FLAGTREE_DEBUGGER_HAS_CANN_RUNTIME
+    if (options_.driverKind == TransferDriverKind::CANN)
+      requireCannEager(options_.streamHandle);
+#endif
+#if FLAGTREE_DEBUGGER_HAS_ENFLAME_RUNTIME
+    if (options_.driverKind == TransferDriverKind::TOPS)
+      adapter_->requireEager(options_.streamHandle);
+#endif
     ensureAdapterReady(meta);
 
     DebugLaunchContext ctx;
@@ -1283,31 +1389,92 @@ public:
     ctx.streamHandle = options_.streamHandle;
     ctx.layout = computeBufferLayout(plan.recordCapacity, plan.recordSize,
                                      plan.payloadBytes);
+    if (runtimeMetadata.recordLayout == "gcu_execution_phase_v5") {
+      ctx.layout.headerBytes += 32;
+      ctx.layout.payloadOffset += 32;
+      ctx.layout.totalBytes += 32;
+    }
+    if (firstLast)
+      ctx.layout.totalBytes *= programCount > 1 ? 2 : 1;
     ctx.bufferSize = ctx.layout.totalBytes;
 
     auto allocation = std::make_unique<BackendTransferAllocation>();
     allocation->bytes = ctx.bufferSize;
-    allocation->deviceBuffer = adapter_->allocateDevice(ctx.bufferSize);
-    if (!allocation->deviceBuffer) {
+    allocation->guardBytesPerSide = firstLast ? 64 : 0;
+    const size_t guards = 2 * allocation->guardBytesPerSide;
+    if (ctx.bufferSize > std::numeric_limits<size_t>::max() - guards)
+      throw std::runtime_error("guarded runtime allocation size overflow");
+    allocation->physicalBytes = ctx.bufferSize + guards;
+    allocation->deviceAllocation =
+        adapter_->allocateDevice(allocation->physicalBytes);
+    if (!allocation->deviceAllocation) {
+      if (options_.driverKind == TransferDriverKind::CANN ||
+          options_.driverKind == TransferDriverKind::TOPS)
+        throw std::runtime_error("failed to allocate runtime device buffer");
       failRuntime("failed to allocate runtime device buffer");
     }
+    allocation->deviceBuffer =
+        static_cast<uint8_t *>(allocation->deviceAllocation) +
+        allocation->guardBytesPerSide;
 
-    allocation->hostBuffer = adapter_->allocateHost(ctx.bufferSize);
-    if (!allocation->hostBuffer) {
-      adapter_->freeDevice(allocation->deviceBuffer);
-      failRuntime("failed to allocate runtime host buffer");
+    try {
+      if (runtimeMetadata.recordLayout == "ascend_source_census_v3" &&
+          reinterpret_cast<uintptr_t>(allocation->deviceBuffer) % 64)
+        throw std::runtime_error(
+            "Ascend census v3 requires 64-byte aligned device storage");
+      allocation->hostAllocation =
+          adapter_->allocateHost(allocation->physicalBytes);
+      if (!allocation->hostAllocation) {
+        if (options_.driverKind == TransferDriverKind::CANN ||
+            options_.driverKind == TransferDriverKind::TOPS)
+          throw std::runtime_error("failed to allocate runtime host buffer");
+        failRuntime("failed to allocate runtime host buffer");
+      }
+      allocation->hostBuffer =
+          static_cast<uint8_t *>(allocation->hostAllocation) +
+          allocation->guardBytesPerSide;
+    } catch (...) {
+      // Preserve the allocation error even if rollback itself also fails.
+      try {
+        adapter_->freeDevice(allocation->deviceAllocation);
+      } catch (const std::exception &error) {
+        std::fprintf(stderr, "FlagPrism debugger allocation rollback: %s\n",
+                     error.what());
+      }
+      throw;
     }
 
+    std::memset(allocation->hostAllocation, 165, allocation->physicalBytes);
     std::memset(allocation->hostBuffer, 0, ctx.bufferSize);
     ctx.deviceCtrlPtr = allocation->deviceBuffer;
     ctx.hostBufferPtr = allocation->hostBuffer;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (allocations_.find(ctx.deviceCtrlPtr) != allocations_.end()) {
+      // An SDK may reuse an address whose previous free returned an error.
+      // Never let a stale quarantined context address a different allocation.
+      for (bool host : {true, false}) {
+        try {
+          if (host)
+            adapter_->freeHost(allocation->hostAllocation);
+          else
+            adapter_->freeDevice(allocation->deviceAllocation);
+        } catch (const std::exception &error) {
+          std::fprintf(stderr, "FlagPrism allocation collision cleanup: %s\n",
+                       error.what());
+        }
+      }
+      throw std::runtime_error("SDK allocation reused a retained runtime "
+                               "identity; context remains quarantined");
+    }
     allocations_[ctx.deviceCtrlPtr] = std::move(allocation);
     return ctx;
   }
 
   uint64_t hiddenArg(const DebugLaunchContext &ctx) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!findAllocationLocked(ctx))
+      throw std::runtime_error("Runtime allocation is no longer active");
     return reinterpret_cast<uint64_t>(ctx.deviceCtrlPtr);
   }
 
@@ -1319,10 +1486,35 @@ public:
     }
 
     std::memset(allocation->hostBuffer, 0, allocation->bytes);
-    // Header initialization is part of launch setup, not payload capture. Keep
-    // it synchronous so the instrumented kernel never observes stale allocation
-    // contents when different backend launch APIs are mixed in one process.
-    adapter_->memsetDevice(allocation->deviceBuffer, 0, allocation->bytes, 0);
+    // Initialize timeline storage on the launch stream so setup is ordered
+    // before its writer without depending on default-stream synchronization.
+    // Legacy layouts retain their synchronous initialization behavior.
+    const uint64_t initializationStream =
+        ((ctx.runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+          (ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+           ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v5")) ||
+         ctx.runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+         ctx.runtimeMetadata.recordLayout == "gcu_site_census_v1" ||
+         ctx.runtimeMetadata.recordLayout == "ascend_source_census_v1" ||
+         (ctx.runtimeMetadata.recordLayout == "ascend_source_census_v2" ||
+          ctx.runtimeMetadata.recordLayout == "ascend_source_census_v3"))
+            ? ctx.streamHandle
+            : 0;
+    if (allocation->guardBytesPerSide)
+      adapter_->memsetDevice(allocation->deviceAllocation, 165,
+                             allocation->physicalBytes, initializationStream);
+    adapter_->memsetDevice(allocation->deviceBuffer, 0, allocation->bytes,
+                           initializationStream);
+
+    if (ctx.runtimeMetadata.recordLayout == "ascend_actor_dynamic_v1" ||
+        ctx.runtimeMetadata.recordLayout == "ascend_source_census_v1" ||
+        (ctx.runtimeMetadata.recordLayout == "ascend_source_census_v2" ||
+         ctx.runtimeMetadata.recordLayout == "ascend_source_census_v3")) {
+      allocation->asyncExportPending = false;
+      allocation->asyncCopySubmitted = false;
+      return; // Actor-local headers are initialized by the actual selected
+              // writers.
+    }
 
     RingBufferHeader header{};
     header.writeIdx = 0;
@@ -1334,9 +1526,26 @@ public:
     header.reserved0 = 0;
     header.reserved1 = 0;
 
-    std::memcpy(allocation->hostBuffer, &header, sizeof(header));
-    adapter_->copyHostToDevice(allocation->deviceBuffer, &header,
-                               sizeof(header), 0);
+    const bool firstLast =
+        ctx.runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+        (ctx.runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+         (ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+          ctx.runtimeMetadata.recordLayout == "gcu_execution_phase_v5"));
+    uint64_t programs = saturatingMul(
+        saturatingMul(ctx.runtimeMetadata.gridX, ctx.runtimeMetadata.gridY),
+        ctx.runtimeMetadata.gridZ);
+    const unsigned slots = firstLast && programs > 1 ? 2 : 1;
+    for (unsigned slot = 0; slot < slots; ++slot) {
+      // reserved1 names the actual logical program in this versioned layout.
+      header.reserved1 =
+          firstLast && slot ? static_cast<uint32_t>(programs - 1) : 0;
+      size_t offset = slot * ctx.layout.payloadOffset;
+      auto *host = static_cast<uint8_t *>(allocation->hostBuffer) + offset;
+      auto *device = static_cast<uint8_t *>(allocation->deviceBuffer) + offset;
+      std::memcpy(host, &header, sizeof(header));
+      adapter_->copyHostToDevice(device, host, sizeof(header),
+                                 initializationStream);
+    }
     allocation->asyncExportPending = false;
     allocation->asyncCopySubmitted = false;
   }
@@ -1367,9 +1576,9 @@ public:
     const uint64_t streamHandle = resolveStreamHandle(ctx, options_);
     allocation->asyncCopySubmitted = false;
     if (options_.driverKind != TransferDriverKind::HOST && streamHandle != 0) {
-      adapter_->copyDeviceToHost(allocation->hostBuffer,
-                                 allocation->deviceBuffer, allocation->bytes,
-                                 streamHandle);
+      adapter_->copyDeviceToHost(allocation->hostAllocation,
+                                 allocation->deviceAllocation,
+                                 allocation->physicalBytes, streamHandle);
       allocation->asyncCopySubmitted = true;
     }
     allocation->asyncExportPending = true;
@@ -1389,19 +1598,44 @@ public:
   }
 
   void release(DebugLaunchContext &ctx) override {
-    std::unique_ptr<BackendTransferAllocation> allocation;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      auto it = allocations_.find(ctx.deviceCtrlPtr);
-      if (it != allocations_.end()) {
-        allocation = std::move(it->second);
-        allocations_.erase(it);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = allocations_.find(ctx.deviceCtrlPtr);
+    std::exception_ptr releaseError;
+    if (it != allocations_.end()) {
+      auto &allocation = *it->second;
+      if (allocation.releaseFailure)
+        throw std::runtime_error("Native release outcome is unknown; "
+                                 "allocation remains quarantined");
+      // An SDK error does not prove that free had no side effects. Attempt each
+      // resource once, retain an unknown outcome, and never retry that pointer.
+      try {
+        adapter_->freeHost(allocation.hostAllocation);
+        allocation.hostAllocation = nullptr;
+      } catch (...) {
+        releaseError = std::current_exception();
       }
-    }
-
-    if (allocation) {
-      adapter_->freeHost(allocation->hostBuffer);
-      adapter_->freeDevice(allocation->deviceBuffer);
+      try {
+        adapter_->freeDevice(allocation.deviceAllocation);
+        allocation.deviceAllocation = nullptr;
+      } catch (...) {
+        if (!releaseError)
+          releaseError = std::current_exception();
+      }
+      if (releaseError) {
+        allocation.releaseFailure = releaseError;
+        try {
+          std::rethrow_exception(releaseError);
+        } catch (const std::exception &error) {
+          throw std::runtime_error(
+              std::string(
+                  "Native release outcome unknown; allocation quarantined: ") +
+              error.what());
+        } catch (...) {
+          throw std::runtime_error(
+              "Native release outcome unknown; allocation quarantined");
+        }
+      }
+      allocations_.erase(it);
     }
 
     ctx.deviceCtrlPtr = nullptr;
@@ -1480,14 +1714,18 @@ private:
     if (it == allocations_.end()) {
       return nullptr;
     }
+    if (it->second->releaseFailure)
+      throw std::runtime_error(
+          "Native allocation is quarantined after an unknown release outcome");
     return it->second.get();
   }
 
   void copyDeviceToHostLocked(const DebugLaunchContext &ctx,
                               BackendTransferAllocation &allocation) {
     const uint64_t streamHandle = resolveStreamHandle(ctx, options_);
-    adapter_->copyDeviceToHost(allocation.hostBuffer, allocation.deviceBuffer,
-                               allocation.bytes, streamHandle);
+    adapter_->copyDeviceToHost(allocation.hostAllocation,
+                               allocation.deviceAllocation,
+                               allocation.physicalBytes, streamHandle);
     allocation.asyncCopySubmitted = streamHandle != 0;
     finalizeAsyncCopyLocked(ctx, allocation);
   }
@@ -1563,7 +1801,9 @@ createRuntimeBackendAdapter(const TransferEngineOptions &options) {
 #if FLAGTREE_DEBUGGER_HAS_ENFLAME_RUNTIME
     return std::make_unique<EnflameRuntimeBackendAdapter>();
 #else
-    failRuntime("TOPS runtime support is not compiled in");
+    throw std::runtime_error(
+        "FlagPrism Enflame debugger runtime is unavailable in this build; "
+        "install a runtime built with the TOPS SDK");
 #endif
   case TransferDriverKind::HOST:
     return std::make_unique<HostRuntimeBackendAdapter>();

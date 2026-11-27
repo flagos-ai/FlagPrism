@@ -1,6 +1,9 @@
 #include "Debugger/Frontend/Bridge.h"
 
 #include <cctype>
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -127,8 +130,23 @@ public:
     }
     request.launchContext = transferEngine.prepare(
         normalizedMeta, artifacts.bufferPlan, runtimeMetadata);
-    transferEngine.initHeader(request.launchContext);
-    request.hiddenArgValue = transferEngine.hiddenArg(request.launchContext);
+    try {
+      transferEngine.initHeader(request.launchContext);
+      request.hiddenArgValue = transferEngine.hiddenArg(request.launchContext);
+    } catch (...) {
+      // Header initialization can fail after allocation. Preserve that error
+      // while attempting to release both owned buffers before unwinding.
+      try {
+        transferEngine.release(request.launchContext);
+      } catch (const std::exception &error) {
+        std::fprintf(stderr, "FlagPrism debugger prepare rollback: %s\n",
+                     error.what());
+      } catch (...) {
+        std::fprintf(stderr,
+                     "FlagPrism debugger prepare rollback: unknown failure\n");
+      }
+      throw;
+    }
     return request;
   }
 
@@ -136,15 +154,26 @@ public:
   prepareOwnedLaunch(const DebugKernelArtifacts &artifacts,
                      const BufferMeta &meta,
                      const DebugRuntimeMetadata &runtimeMetadata,
-                     uint64_t streamHandle) override {
+                     uint64_t streamHandle, bool initialize) override {
     BufferMeta normalizedMeta = normalizeBufferMeta(artifacts, meta);
 
     PreparedDebugLaunch prepared;
     prepared.transferOptions =
         makeTransferEngineOptions(normalizedMeta.backendKind, streamHandle);
     prepared.transferEngine = createTransferEngine(prepared.transferOptions);
-    prepared.request = prepareLaunch(artifacts, normalizedMeta, runtimeMetadata,
-                                     *prepared.transferEngine);
+    if (initialize) {
+      prepared.request = prepareLaunch(
+          artifacts, normalizedMeta, runtimeMetadata, *prepared.transferEngine);
+    } else {
+      if (!artifacts.hiddenArgEnabled)
+        throw std::invalid_argument("Uninitialized launch requires hidden ABI");
+      prepared.request.bufferMeta = normalizedMeta;
+      prepared.request.runtimeMetadata = runtimeMetadata;
+      prepared.request.launchContext = prepared.transferEngine->prepare(
+          normalizedMeta, artifacts.bufferPlan, runtimeMetadata);
+      prepared.request.hiddenArgValue =
+          prepared.transferEngine->hiddenArg(prepared.request.launchContext);
+    }
     return prepared;
   }
 };

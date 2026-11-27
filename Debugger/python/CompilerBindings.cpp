@@ -1,4 +1,5 @@
 #include "Debugger/IR/Dialect.h"
+#include "Debugger/Instrumentation/AscendProgramAnchor.h"
 #include "Debugger/Instrumentation/Passes.h"
 #include "Debugger/Metadata/Passes.h"
 #include "ir.h"
@@ -32,6 +33,7 @@ void validateRecordLevel(int32_t level) {
 } // namespace
 
 void init_flagtree_debugger_compiler(py::module_ &m) {
+  m.attr("CONTROL_FLOW_METADATA_VERSION") = 2;
   using namespace mlir;
   using namespace mlir::flagtree::debugger;
 
@@ -82,6 +84,32 @@ void init_flagtree_debugger_compiler(py::module_ &m) {
     loadDebuggerDialect(*builder.getContext());
     return builder.create<CollectEndOp>(IntegerAttr());
   });
+  m.attr("ASCEND_SOURCE_PROGRAM_ANCHOR_VERSION") = 1;
+  m.def("prepare_ascend_program_anchors", [](ModuleOp mod) {
+    if (auto error = prepareAscendProgramAnchors(mod))
+      throw py::value_error(llvm::toString(std::move(error)));
+  });
+  m.attr("ASCEND_SOURCE_CENSUS_VERSION") = 3;
+  m.def("prepare_ascend_source_census_abi",
+        [](ModuleOp mod, const std::vector<uint32_t> &selectedSiteIds) {
+          auto result = prepareAscendSourceCensusAbi(mod, selectedSiteIds);
+          if (!result)
+            throw py::value_error(llvm::toString(result.takeError()));
+          py::dict abi;
+          abi["version"] = 3;
+          abi["hidden_argument_index"] = *result;
+          abi["site_count"] = selectedSiteIds.size();
+          abi["records_per_instance"] = 3 * selectedSiteIds.size();
+          abi["record_size"] = 8;
+          abi["record_layout"] = "ascend_source_census_v3";
+          return abi;
+        });
+  m.def("prepare_late_observation_abi", [](ModuleOp mod) {
+    auto result = prepareLateObservationAbi(mod);
+    if (!result)
+      throw py::value_error(llvm::toString(result.takeError()));
+    return *result;
+  });
   m.def("has_debug_collect_markers",
         [](ModuleOp mod) { return hasDebugCollectMarkers(mod); });
   m.def("insert_default_debug_collect_markers", [](ModuleOp mod, int32_t level,
@@ -116,6 +144,39 @@ void init_flagtree_debugger_compiler(py::module_ &m) {
   });
   m.def("set_debug_addr_level", [](ModuleOp mod, int32_t addrLevel) {
     setDebugAddrLevel(mod, addrLevel);
+  });
+  m.def("set_debug_census_enabled", &setDebugCensusEnabled);
+  m.def("set_debug_dynamic_timeline_options", [](ModuleOp mod, uint32_t program,
+                                                 uint32_t actor,
+                                                 uint32_t sampleEvery) {
+    if (auto error =
+            setDebugDynamicTimelineOptions(mod, program, actor, sampleEvery))
+      throw py::value_error(llvm::toString(std::move(error)));
+  });
+  m.attr("GCU_TIMELINE_STORAGE_VERSION") = 2;
+  m.attr("GCU_TIMELINE_PUBLISHER_VERSION") = 2;
+  m.attr("GCU_TIMELINE_CLOCK_IDENTITY_VERSION") = 1;
+  m.def("set_debug_dynamic_timeline_first_last_options",
+        [](ModuleOp mod, uint32_t actor, uint32_t sampleEvery,
+           uint32_t capacity) {
+          if (auto error = setDebugDynamicTimelineFirstLastOptions(
+                  mod, actor, sampleEvery, capacity))
+            throw py::value_error(llvm::toString(std::move(error)));
+        });
+  m.def("set_debug_dynamic_publication_work_items",
+        [](ModuleOp mod, uint32_t workItems) {
+          if (auto error = setDebugDynamicPublicationWorkItems(mod, workItems))
+            throw py::value_error(llvm::toString(std::move(error)));
+        });
+  m.def("set_debug_dynamic_timeline_sites",
+        [](ModuleOp mod, const std::vector<uint32_t> &sites) {
+          if (auto error = setDebugDynamicTimelineSites(mod, sites))
+            throw py::value_error(llvm::toString(std::move(error)));
+        });
+  m.def("get_debug_dynamic_timeline_site_error", [](ModuleOp mod) {
+    auto error =
+        mod->getAttrOfType<StringAttr>("flagtree.debug.dynamic_site_error");
+    return error ? error.getValue().str() : std::string();
   });
   m.def("set_debug_timeline_enabled", [](ModuleOp mod, bool enabled) {
     setDebugTimelineEnabled(mod, enabled);
