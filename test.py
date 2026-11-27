@@ -700,6 +700,14 @@ def main():
         write_json(run / "cpu-cases.json", checks)
         print(dict(Counter(c["status"] for c in checks)))
         return int(any(c["status"] != "PASS" for c in checks))
+    # Isolated SDK launchers can preload extensions and choose package roots.
+    # Reuse that interpreter setup for both the probe and the actual case.
+    python_command = [sys.executable]
+    bootstrap = getattr(sys, "_flagprism_python_bootstrap", ())
+    if bootstrap:
+        python_command += [
+            *subprocess._args_from_interpreter_flags(), *bootstrap
+        ]
     unavailable_stages = {}
     for stage in args.stages:
         if stage == "execute":
@@ -707,7 +715,7 @@ def main():
         try:
             probe = subprocess.run(
                 [
-                    sys.executable,
+                    *python_command,
                     "-c",
                     "import importlib.util, sys; "
                     "sys.exit(0 if importlib.util.find_spec('flagtree') and "
@@ -808,7 +816,7 @@ def main():
             out.mkdir(parents=True)
             result_file = out / "result.json"
             cmd = [
-                sys.executable,
+                *python_command,
                 str(Path(__file__).resolve()),
                 "--worker",
                 str(case_file),
