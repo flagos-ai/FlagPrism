@@ -11,11 +11,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import time
 import uuid
 
-from .timeline_nvidia_late_raw import late_raw_byte_budget
+from ._llvm_recorder import (
+    LateCompileError,
+    bounded_integer as _integer,
+    file_sha256 as _sha,
+    retain_failure_receipt,
+    run_recorder,
+    validate_record_layout,
+)
+from . import _llvm_recorder
 
 NAVIGATION_NORMALIZATION = 'llvm-module-id-comment-v1'
 
@@ -28,28 +35,6 @@ def navigation_input_sha256(llvm_text):
                   remainder
                   if first.startswith('; ModuleID = ') else llvm_text)
     return hashlib.sha256(normalized.encode()).hexdigest()
-
-
-class LateCompileError(RuntimeError):
-    pass
-
-
-def _sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _integer(value, name, lower, upper):
-    if type(value) is not int or not lower <= value <= upper:
-        raise LateCompileError('Invalid ' + name)
-    return value
-
-
-def _automatic_pair_budget(actors, full):
-    if full:
-        target = min(8 * 1024 * 1024,
-                     max(2 * 1024 * 1024, 2 * actors * (6 + 4 * 512) * 8))
-        return (1 << (target.bit_length() - 1)) - 128
-    return min(8 * 1024 * 1024 - 128, 2 * actors * (6 + 4 * 4096) * 8)
 
 
 class MetaxLLVMTransform:
@@ -72,6 +57,7 @@ class MetaxLLVMTransform:
         if not self.tool.is_file() or not os.access(self.tool, os.X_OK):
             raise LateCompileError('Late recorder is not an executable file')
         self.tool_sha256 = _sha(self.tool)
+        self.recorder_validation_sha256 = _sha(Path(_llvm_recorder.__file__))
         self.root = Path(artifact_root)
         self.root.mkdir(parents=True, exist_ok=True)
         if (event_planner is None) != (selection_identity is None):
@@ -103,6 +89,7 @@ class MetaxLLVMTransform:
                 transform_version=5,
                 selection_identity=self.selection_identity,
                 tool_sha256=self.tool_sha256,
+                recorder_validation_sha256=self.recorder_validation_sha256,
                 navigation_input_normalization=NAVIGATION_NORMALIZATION,
                 inventory_version=1,
                 recorder='shared-event-plan-v1',
@@ -120,6 +107,7 @@ class MetaxLLVMTransform:
                     'cfg-source-or-native-role-after-checkpoint-coordinates-v5'
                     if self.detail_level == 1 else 'legacy-logical-sites-v1',
                     tool_sha256=self.tool_sha256,
+                    recorder_validation_sha256=self.recorder_validation_sha256,
                     max_sites=self.max_sites,
                     capacity=self.capacity,
                     capacity_policy='bounded-actor-bytes-v4'
@@ -196,24 +184,13 @@ class MetaxLLVMTransform:
                 ]
                 receipt.update(state='inspecting', inventory_argv=inspect_argv)
                 save()
-                with (attempt / 'inventory.stdout.log').open('xb') as out, (
-                        attempt / 'inventory.stderr.log').open('xb') as err:
-                    child = subprocess.Popen(inspect_argv,
-                                             stdout=out,
-                                             stderr=err,
-                                             start_new_session=True)
-                    receipt['inventory_pid'] = child.pid
-                    save()
-                    try:
-                        code = child.wait(timeout=self.timeout)
-                    except BaseException:
-                        from ._deadline import _stop_worker
-                        if child.poll() is None:
-                            _stop_worker(child)
-                        if child.poll() is None:
-                            child.kill()
-                        child.wait(timeout=10)
-                        raise
+                code = run_recorder(inspect_argv,
+                                    attempt,
+                                    self.timeout,
+                                    receipt,
+                                    save,
+                                    inventory=True,
+                                    started=started)
                 if code:
                     raise LateCompileError(
                         'Native inventory analysis failed (exit ' + str(code) +
@@ -237,39 +214,13 @@ class MetaxLLVMTransform:
                     inventory_sha256=common_event_plan['inventory_sha256'],
                     event_plan_sha256=common_event_plan['plan_sha256'])
                 save()
-            with (attempt / 'stdout.log').open('xb') as out, (
-                    attempt / 'stderr.log').open('xb') as err:
-                child = subprocess.Popen(argv,
-                                         stdout=out,
-                                         stderr=err,
-                                         start_new_session=True)
-                try:
-                    fields = Path('/proc/' + str(child.pid) +
-                                  '/stat').read_text().rsplit(')',
-                                                              1)[1].split()
-                    receipt.update(state='running',
-                                   pid=child.pid,
-                                   startticks=int(fields[19]),
-                                   pgid=int(fields[2]))
-                    save()
-                    code = child.wait(timeout=self.timeout)
-                except BaseException:
-                    # Own process and descendants only; includes detached children.
-                    from ._deadline import _stop_worker
-                    try:
-                        if child.poll() is None:
-                            _stop_worker(child)
-                    finally:
-                        # Retain the direct-child fallback when /proc cannot
-                        # provide the identity needed for descendant discovery.
-                        if child.poll() is None:
-                            child.kill()
-                        child.wait(timeout=10)
-                    raise
-                finally:
-                    receipt.update(returncode=child.returncode,
-                                   wall_ns=time.monotonic_ns() - started)
-                    save()
+            code = run_recorder(argv,
+                                attempt,
+                                self.timeout,
+                                receipt,
+                                save,
+                                inventory=False,
+                                started=started)
             if code:
                 raise LateCompileError('Native LLVM recorder failed (exit ' +
                                        str(code) + ')')
@@ -353,41 +304,7 @@ class MetaxLLVMTransform:
             if actors > product:
                 raise LateCompileError(
                     'Observer count exceeds actual block dimensions')
-            capacity = self.capacity
-            if capacity is None:
-                full = plan.get('requires_full_footprint')
-                if type(full) is not bool or plan.get(
-                        'capacity_policy') != 'bounded-actor-bytes-v4':
-                    raise LateCompileError(
-                        'Native automatic record policy differs')
-                budget = _automatic_pair_budget(actors, full)
-                if plan.get('automatic_pair_budget_bytes') != budget:
-                    raise LateCompileError(
-                        'Native automatic raw byte budget differs')
-                words = budget // (2 * actors * 8)
-                if words < 10:
-                    raise LateCompileError(
-                        'Automatic record budget lacks room for its header')
-                capacity = min(4096, (words - 6) // 4)
-            if plan.get('header_words') != 6 or plan.get(
-                    'capacity_per_program') != capacity:
-                raise LateCompileError('Native record capacity/header differs')
-            stride = actors * (6 + 4 * capacity) * 8
-            if plan.get('segment_words') != stride // 8:
-                raise LateCompileError('Native physical layout differs')
-            if 2 * stride > late_raw_byte_budget(plan):
-                raise LateCompileError('Compact allocation exceeds raw budget')
-            sites = plan.get('sites')
-            if not isinstance(sites, list) or not 1 <= len(sites) <= 4096:
-                raise LateCompileError(
-                    'Native manifest lacks bounded site inventory')
-            ids = [
-                _integer(site.get('site_id'), 'native site ID', 1, 4096)
-                for site in sites if isinstance(site, dict)
-            ]
-            if len(ids) != len(sites) or len(set(ids)) != len(ids):
-                raise LateCompileError(
-                    'Native site IDs are missing or duplicated')
+            stride, _ = validate_record_layout(plan, actors, self.capacity)
             # Keep this outside compiler_binding: the existing cache verifier
             # reconstructs and compares all other plan fields from raw LLVM.
             plan['navigation_input_sha256'] = navigation_input_sha256(
@@ -415,5 +332,5 @@ class MetaxLLVMTransform:
                            error_type=type(error).__name__,
                            error=str(error),
                            wall_ns=time.monotonic_ns() - started)
-            save()
+            retain_failure_receipt(save, error)
             raise
