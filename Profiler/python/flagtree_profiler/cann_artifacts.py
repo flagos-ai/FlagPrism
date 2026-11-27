@@ -52,6 +52,8 @@ def _metadata(base):
     config = metadata.get("config", {})
     if not isinstance(config, dict):
         raise ValueError("CANN capture config must be an object")
+    if config.get("aclprof_output_cleanup") == "removed":
+        return None
     configured = config.get("aclprof_output_path") or config.get("output_path")
     if not configured:
         if any(
@@ -410,9 +412,10 @@ def cleanup_retained_native_capture(base, output):
         raise RuntimeError(
             "Safe CANN temporary cleanup requires fd-based rmtree")
     shutil.rmtree(source)
-    try:
-        owned_root.rmdir()
-    except OSError as error:
-        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-            raise
+    if _true(config.get("aclprof_output_private_root", False)):
+        try:
+            owned_root.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
     return True

@@ -296,31 +296,22 @@ def _internal_timeline_events_for_run(run_index: int, run: dict,
 
 
 def _load_timeline(path: Path) -> dict:
-    if path.exists():
-        text = path.read_text()
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return json.loads(text.splitlines()[0])
-    return {
-        "displayTimeUnit":
-        "us",
-        "traceEvents": [{
-            "name": "process_name",
-            "ph": "M",
-            "pid": 0,
-            "args": {
-                "name": "FlagTree Profiler IR"
-            },
-        }],
-    }
+    return _load_json_object(
+        path, {
+            "displayTimeUnit":
+            "us",
+            "traceEvents": [{
+                "name": "process_name",
+                "ph": "M",
+                "pid": 0,
+                "args": {
+                    "name": "FlagTree Profiler IR"
+                },
+            }],
+        })
 
 
-def _augment_timeline(path: Path,
-                      runs: list[dict],
-                      synthesize_kernel_events: bool = False) -> None:
-    # Legacy argument retained for callers; host intervals never synthesize a
-    # device lifecycle, and kernel names/order never associate internal records.
+def _augment_timeline(path: Path, runs: list[dict]) -> None:
     timeline = _load_timeline(path)
     events = timeline.setdefault('traceEvents', [])
     additions = []
@@ -721,14 +712,15 @@ def _augment_hatchet(path: Path,
 
 
 def _load_json_object(path: Path, default: dict) -> dict:
-    if path.exists():
-        try:
-            data = json.loads(path.read_text())
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return dict(default)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return dict(default)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Invalid profile JSON in {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return data
 
 
 def _append_unique(items: list, value: object) -> None:
@@ -1049,11 +1041,7 @@ def _augment_instrumentation_artifacts(
     runs = [
         run for run in runs if run.get("capture_status") != "decode_failed"
     ]
-    _augment_timeline(
-        base.with_suffix(".timeline.json"),
-        runs,
-        synthesize_kernel_events=ir_default_for_triton,
-    )
+    _augment_timeline(base.with_suffix(".timeline.json"), runs)
     # FlagPrism：propagate the native session device to inserted IR tree nodes.
     meta = _load_json_object(base.with_suffix(".meta.json"), {})
     device_id = int((meta.get("device") or {}).get("id", 0))
@@ -1095,6 +1083,30 @@ def _export_session(state):
                        compact_html=state.get('detail') == 'timeline')
 
 
+def _sync_directory(directory):
+    descriptor = os.open(directory,
+                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_durable_sidecar(destination, data):
+    descriptor, temporary = tempfile.mkstemp(prefix=".profile-",
+                                             dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        _sync_directory(destination.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def _snapshot_cann_launch_receipts(state):
     if not state.get("capture_context") or not _is_cann_backend(
             str(state.get("backend") or "")):
@@ -1105,28 +1117,6 @@ def _snapshot_cann_launch_receipts(state):
     receipts = profiler_native.drain_cann_launch_receipts(state["session"])
     path = Path(
         state["name"]).with_suffix(".cann-launch-receipts.json").absolute()
-
-    def sync_directory(directory):
-        descriptor = os.open(directory,
-                             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-    def atomic_write(destination, data):
-        descriptor, temporary = tempfile.mkstemp(prefix=".cann-receipts-",
-                                                 dir=destination.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, destination)
-            sync_directory(destination.parent)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
 
     # Native drain permits closed contexts to be collected. Preserve its exact
     # returned payload before source lookup or augmentation can fail/mutate it.
@@ -1160,8 +1150,8 @@ def _snapshot_cann_launch_receipts(state):
             directory = Path(
                 tempfile.mkdtemp(prefix="flagprism-cann-receipt-recovery-",
                                  dir=parent))
-            atomic_write(directory / "receipts.json", recovery)
-            sync_directory(directory.parent)
+            _write_durable_sidecar(directory / "receipts.json", recovery)
+            _sync_directory(directory.parent)
             journal = directory / "receipts.json"
             break
         except OSError as error:
@@ -1217,7 +1207,7 @@ def _snapshot_cann_launch_receipts(state):
                 }
             else:
                 receipt["invocation_identity"] = None
-        atomic_write(
+        _write_durable_sidecar(
             path,
             json.dumps(
                 {
@@ -1242,7 +1232,7 @@ def _snapshot_cann_launch_receipts(state):
     # Only this invocation's private journal is removed, after durable sidecar.
     journal.unlink()
     journal.parent.rmdir()
-    sync_directory(journal.parent.parent)
+    _sync_directory(journal.parent.parent)
     state.pop("cann_receipt_recovery_path", None)
 
 
@@ -1303,28 +1293,6 @@ def _export_native_observations(state):
         return
     path = Path(state["name"]).with_suffix(".observations.json").absolute()
 
-    def sync_directory(directory):
-        descriptor = os.open(directory,
-                             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-    def atomic_write(destination, data):
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=".native-observations-", dir=destination.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, destination)
-            sync_directory(destination.parent)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-
     # Preserve the original packet bytes before parsing or rewriting a possibly
     # damaged sidecar. A fallback journal is independent of automatic stage
     # cleanup and its explicit path is included in every subsequent error.
@@ -1368,8 +1336,8 @@ def _export_native_observations(state):
                 tempfile.mkdtemp(prefix="flagprism-observation-recovery-",
                                  dir=parent))
             journal = directory / "captures.json"
-            atomic_write(journal, recovery)
-            sync_directory(directory.parent)
+            _write_durable_sidecar(journal, recovery)
+            _sync_directory(directory.parent)
             break
         except OSError as error:
             recovery_errors.append(error)
@@ -1418,7 +1386,7 @@ def _export_native_observations(state):
                 continue
             previous.append(capture)
             observations.extend(capture["decoded"]["observations"])
-        atomic_write(
+        _write_durable_sidecar(
             path,
             json.dumps(existing, indent=2, allow_nan=False).encode() + b"\n")
         InstrumentationHook.ack_observation_captures(state["session"],
@@ -1612,6 +1580,42 @@ def _timeline_record_budget(detail, value):
     return value
 
 
+def _timeline_capacity_limit(backend):
+    if _uses_native_ir_backend(backend):
+        return 32768
+    if _is_cann_backend(backend) or _is_enflame_backend(backend):
+        return 16384
+    return 4096
+
+
+def _ir_timeline_capture(backend, *, level, sites, capacity, common_policy):
+    from .observations import ObservationRequest
+
+    if _is_cann_backend(backend):
+        from .timeline_ascend import AscendTimelineCollector
+        collector = AscendTimelineCollector(record_capacity=capacity)
+        default_capacity = 2048
+    else:
+        from .timeline_enflame import EnflameTimelineCollector
+        collector = EnflameTimelineCollector()
+        default_capacity = 512
+    request = ObservationRequest(
+        programs=None,
+        program_policy='runtime_first_last',
+        automatic=True,
+        detail_level=level,
+        include_phase_context=common_policy is not None,
+        common_policy_sha256=(common_policy['common_policy_sha256']
+                              if common_policy else None),
+        record_fields=tuple(common_policy['record_fields'])
+        if common_policy else None,
+        max_sites=sites,
+        max_events_per_instance=default_capacity
+        if capacity is None else capacity,
+    )
+    return collector, request
+
+
 def _detail_settings(mode, detail, max_sites, capacity, observation_request):
     """Resolve component-level configuration before any capture side effect."""
     config = parse_detail_mode(mode)
@@ -1640,8 +1644,6 @@ def _detail_settings(mode, detail, max_sites, capacity, observation_request):
         # One public v2 budget for both levels and every backend. Legacy modes
         # return above and retain their existing backend-specific defaults.
         capacity = 4096
-    _timeline_site_budget('timeline', max_sites)
-    _timeline_record_budget('timeline', capacity)
     return config, 'timeline', max_sites, capacity
 
 
@@ -1762,64 +1764,22 @@ def start(
                 'Timeline automatic mode cannot use an explicit mode/request')
         if hook not in (None, 'instrumentation'):
             raise ValueError('Timeline requires the instrumentation hook')
-        if common_request is None:
-            backend = _automatic_backend(backend)
-        else:
-            backend = _automatic_backend(backend, public_detail=True)
-        if (timeline_capacity is not None and timeline_capacity > 4096 and
-                not (_is_enflame_backend(backend) or _is_cann_backend(backend)
-                     or _uses_native_ir_backend(backend))):
+        backend = _automatic_backend(backend,
+                                     public_detail=detail_config is not None)
+        limit = _timeline_capacity_limit(backend)
+        if timeline_capacity is not None and timeline_capacity > limit:
             raise ValueError(
-                'timeline_record_capacity above 4096 requires Enflame, Ascend or MetaX/HCU'
-            )
-        if timeline_capacity is not None and timeline_capacity > 16384 and not _uses_native_ir_backend(
-                backend):
-            raise ValueError(
-                'timeline_record_capacity above 16384 requires MetaX or HCU')
+                f'timeline_record_capacity exceeds {backend} limit of {limit}')
         if backend == 'instrumentation':
             from .mode import Default
             mode = Default(buffer_size=32768)
-        elif (backend == "roctracer" or _uses_native_ir_backend(backend)
-              or _is_tianshu_backend(backend)
-              or _is_mthreads_backend(backend)):
-            pass
-        elif _is_cann_backend(backend):
-            from .timeline_ascend import AscendTimelineCollector
-            from .observations import ObservationRequest
-            timeline_collector = AscendTimelineCollector(
-                record_capacity=timeline_capacity)
-            observation_request = ObservationRequest(
-                programs=None,
-                program_policy='runtime_first_last',
-                automatic=True,
-                detail_level=detail_level,
-                include_phase_context=detail_config is not None,
-                common_policy_sha256=(common_request['common_policy_sha256']
-                                      if common_request else None),
-                record_fields=(tuple(common_request['record_fields'])
-                               if common_request else None),
-                max_sites=timeline_sites,
-                max_events_per_instance=(2048 if timeline_capacity is None else
-                                         timeline_capacity))
-        elif _is_enflame_backend(backend):
-            from .timeline_enflame import EnflameTimelineCollector
-            from .observations import ObservationRequest
-            timeline_collector = EnflameTimelineCollector()
-            observation_request = ObservationRequest(
-                programs=None,
-                program_policy='runtime_first_last',
-                automatic=True,
-                detail_level=detail_level,
-                include_phase_context=detail_config is not None,
-                common_policy_sha256=(common_request['common_policy_sha256']
-                                      if common_request else None),
-                record_fields=(tuple(common_request['record_fields'])
-                               if common_request else None),
-                max_sites=timeline_sites,
-                max_events_per_instance=(512 if timeline_capacity is None else
-                                         timeline_capacity))
-        else:
-            raise ValueError('Timeline is not yet implemented on this backend')
+        elif _is_cann_backend(backend) or _is_enflame_backend(backend):
+            timeline_collector, observation_request = _ir_timeline_capture(
+                backend,
+                level=detail_level,
+                sites=timeline_sites,
+                capacity=timeline_capacity,
+                common_policy=common_request)
         hook = 'instrumentation'
     if detail == "auto":
         if observation_request is not None or mode is not None:
@@ -1952,21 +1912,21 @@ def start(
                     **metadata
                 }
             return existing["session"]
-    if not _active_sessions:
-        LaunchHook.reset_capture()
-    set_profiling_on()
     ir_session_exists = any(
         state.get("instrumentation_hook", False)
         for state in _active_sessions.values())
     instrumentation_was_active = any(
         state.get("instrumentation_hook") and state.get("active", True)
         for state in _active_sessions.values())
-    if ir_session_exists and any(
+    if use_instrumentation_hook and ir_session_exists and any(
             state.get("instrumentation_hook")
             and state.get("observation_request") != request_spec
             for state in _active_sessions.values()):
         raise ValueError(
             "Nested IR sessions must use the same observation request")
+    if not _active_sessions:
+        LaunchHook.reset_capture()
+    set_profiling_on()
     instrumentation_activated = use_instrumentation_hook and not instrumentation_was_active
     session = None
     native_hook = None

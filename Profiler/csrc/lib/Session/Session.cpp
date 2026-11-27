@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -386,16 +387,15 @@ bool parseBoolOption(const std::string &value) {
          normalized == "yes";
 }
 
-std::string makeTemporaryCannOutputRoot(size_t sessionId) {
-  auto now = std::chrono::system_clock::now().time_since_epoch().count();
-  auto name = "flagtree_profiler_cann_profile_" + std::to_string(now) + "_" +
-              std::to_string(sessionId);
-  std::error_code ec;
-  auto root = std::filesystem::temp_directory_path(ec);
-  if (ec) {
-    root = std::filesystem::path("/tmp");
-  }
-  return (root / name).string();
+std::string makeTemporaryCannOutputRoot(std::filesystem::path parent) {
+  std::filesystem::create_directories(parent);
+  auto pattern = (std::filesystem::canonical(parent) /
+                  "flagtree_profiler_cann_profile_XXXXXX")
+                     .string();
+  if (!mkdtemp(pattern.data()))
+    throw std::runtime_error(
+        "Could not create a private CANN output directory");
+  return pattern;
 }
 
 bool adapterOptionEnabled(const std::map<std::string, std::string> &options,
@@ -411,27 +411,31 @@ bool adapterOptionEnabled(const std::map<std::string, std::string> &options,
 }
 
 void isolateCannRuntimeOutputPath(VendorProfilePlan &plan, size_t sessionId) {
-  if (!adapterOptionEnabled(plan.requested.adapterOptions,
+  auto &options = plan.requested.adapterOptions;
+  options.erase("aclprof_output_root");
+  options.erase("aclprof_output_private_root");
+  if (!adapterOptionEnabled(options,
                             {"aclprof_runtime_enabled", "cann_aclprof_runtime"},
                             false)) {
     return;
   }
 
-  auto &options = plan.requested.adapterOptions;
   std::string pathKey = "aclprof_output_path";
   if (options.find(pathKey) == options.end() &&
       options.find("output_path") != options.end()) {
     pathKey = "output_path";
   }
 
-  bool useTemporaryRoot =
+  const bool useTemporaryRoot =
       adapterOptionEnabled(options, {"aclprof_output_path_temporary"}, false);
   auto rootIt = options.find(pathKey);
   std::string root = rootIt != options.end() ? rootIt->second : "";
-  if (trim(root).empty() && useTemporaryRoot) {
-    root = makeTemporaryCannOutputRoot(sessionId);
-  }
-  if (trim(root).empty()) {
+  if (useTemporaryRoot) {
+    root = makeTemporaryCannOutputRoot(
+        trim(root).empty() ? std::filesystem::temp_directory_path()
+                           : std::filesystem::path(root));
+    options["aclprof_output_private_root"] = "true";
+  } else if (trim(root).empty()) {
     root = "./flagtree_profiler_cann_profile";
   }
 
@@ -453,21 +457,22 @@ void isolateCannRuntimeOutputPath(VendorProfilePlan &plan, size_t sessionId) {
 void cleanupTemporaryCannOutput(const VendorProfilePlan &plan,
                                 std::map<std::string, std::string> &config,
                                 std::vector<std::string> &degradeReasons) {
-  if (!adapterOptionEnabled(plan.requested.adapterOptions,
-                            {"aclprof_output_path_temporary"}, false)) {
+  const auto &options = plan.requested.adapterOptions;
+  if (!adapterOptionEnabled(options, {"aclprof_output_private_root"}, false)) {
     return;
   }
-  auto rootIt = plan.requested.adapterOptions.find("aclprof_output_root");
-  if (rootIt == plan.requested.adapterOptions.end() ||
-      trim(rootIt->second).empty()) {
-    return;
-  }
+  const std::filesystem::path root = options.at("aclprof_output_root");
+  const auto path = options.count("aclprof_output_path")
+                        ? options.at("aclprof_output_path")
+                        : options.at("output_path");
   std::error_code ec;
-  auto removed = std::filesystem::remove_all(rootIt->second, ec);
+  auto removed = std::filesystem::remove_all(path, ec);
+  if (!ec)
+    removed += std::filesystem::remove(root, ec);
   if (ec) {
     appendUnique(degradeReasons,
-                 {"Failed to remove temporary CANN profiler output '" +
-                  rootIt->second + "': " + ec.message()});
+                 {"Failed to remove temporary CANN profiler output '" + path +
+                  "': " + ec.message()});
     config["aclprof_output_cleanup"] = "failed";
   } else {
     config["aclprof_output_cleanup"] = "removed";
@@ -772,7 +777,7 @@ void Session::finalize(const std::string &outputFormat) {
 
     if (hookName == "instrumentation" &&
         adapterOptionEnabled(vendorPlan.requested.adapterOptions,
-                             {"aclprof_output_path_temporary"}, false)) {
+                             {"aclprof_output_private_root"}, false)) {
       // The bundle collector copies and validates the SDK databases before
       // deleting the temporary directory.
       metadata.config["aclprof_output_cleanup"] =

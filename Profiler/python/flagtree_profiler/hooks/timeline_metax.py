@@ -144,7 +144,7 @@ class MetaxTimelineHook(LateTimelineHook):
                 (Path('captures') / identity).with_suffix('.events.json'))
             _persist(directory / events_file,
                      json.dumps(canonical, separators=(',', ':')).encode())
-            from ..timeline_metax_perfetto import write_counter_tick_exports
+            from ..timeline_raw_perfetto import write_counter_tick_exports
             capture['counter_tick_exports'] = write_counter_tick_exports(
                 directory,
                 Path('captures') / identity, canonical)

@@ -5,8 +5,6 @@ The model consumes all actors of a uniform CTA path. It preserves native absolut
 shared addresses; each program supplies its actual dynamic-shared symbol base.
 """
 from collections import Counter
-import hashlib
-import struct
 
 
 class LateModelError(ValueError):
@@ -16,119 +14,6 @@ class LateModelError(ValueError):
 def _need(value, message):
     if not value:
         raise LateModelError(message)
-
-
-def decode_probe(manifest, metadata, allocation):
-    """Decode original words, never cached event/status fields."""
-    _need(
-        type(allocation) is bytes and len(allocation) % 8 == 0,
-        'Invalid original allocation bytes')
-    actors, capacity = manifest['actors'], manifest['capacity_per_program']
-    header, stride = manifest['header_words'], manifest['segment_words']
-    _need(
-        type(actors) is int and actors == 128 and type(capacity) is int
-        and 1 <= capacity <= 4096 and type(header) is int and header == 6,
-        'Unsupported bounded experimental layout')
-    _need(
-        type(stride) is int and stride == actors * (header + 4 * capacity)
-        and metadata['stride_words'] == stride
-        and metadata['word_count'] == len(allocation) // 8,
-        'Manifest/allocation dimensions differ')
-    guard = metadata['guard_words']
-    _need(
-        type(guard) is int and 1 <= guard <= 1024,
-        'Invalid allocation guard size')
-    words = struct.unpack('<' + str(len(allocation) // 8) + 'Q', allocation)
-    _need(words[:guard] == words[-guard:] == (0x5A5A1234, ) * guard,
-          'Original allocation guard changed')
-    words = words[guard:-guard]
-    _need(
-        len(words) % stride == 0 and 1 <= len(words) // stride <= 4096,
-        'Incomplete program allocation')
-    sites = {}
-    for row in manifest['sites']:
-        site = row['site_id']
-        _need(
-            type(site) is int and site > 0 and site not in sites,
-            'Duplicate or invalid site')
-        _need(
-            row['kind'] in {
-                'copy_submit_after', 'commit_after', 'wait_bracket',
-                'cta_barrier_after', 'shared_store_after',
-                'shared_load_issue_bracket', 'shared_load_native_bracket',
-                'matrix_issue_bracket', 'warp_sync_issue_bracket'
-            }, 'Unknown native observation kind')
-        if row['kind'] == 'shared_load_issue_bracket' and 'members' in row:
-            allowed = {
-                'llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3',
-                'llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16.p3'
-            }
-            _need(
-                type(row['members']) is list and row['members'] and all(
-                    m.get('native_operation') in allowed
-                    for m in row['members']),
-                'Unmodeled native ldmatrix operand geometry')
-        sites[site] = row
-    count_programs = len(words) // stride
-    expected_programs = list(range(count_programs))
-    if manifest.get('compact_programs'):
-        grid = metadata['grid']
-        _need(
-            type(grid) is list and len(grid) == 3
-            and all(type(v) is int and v > 0 for v in grid),
-            'Missing actual launch grid for compact sampling')
-        total = grid[0] * grid[1] * grid[2]
-        expected_programs = [0] if total == 1 else [0, total - 1]
-        _need(count_programs == len(expected_programs),
-              'Physical allocation differs from selected logical programs')
-    result = []
-    for program in range(len(words) // stride):
-        part = words[program * stride:(program + 1) * stride]
-        sequences, shared_bases = [], set()
-        for actor in range(actors):
-            count, overflow, magic, identity, base, actual_actor = [
-                part[i * actors + actor] for i in range(header)
-            ]
-            _need(
-                0 < count <= capacity and overflow == 0 and magic == 0x46504C34
-                and identity == expected_programs[program]
-                and actual_actor == actor,
-                'Incomplete/mixed actor publication')
-            shared_bases.add(base)
-            rows, previous = [], 0
-            for occurrence in range(count):
-                site, begin, end, payload = [
-                    part[(header + 4 * occurrence + i) * actors + actor]
-                    for i in range(4)
-                ]
-                _need(site in sites and previous <= begin <= end and begin > 0,
-                      'Invalid site or observer clock order')
-                previous = end
-                rows.append(
-                    dict(site_id=site,
-                         begin_tick=begin,
-                         end_tick=end,
-                         payload=payload))
-            _need(
-                all(part[i * actors + actor] == 0
-                    for i in range(header + 4 * count, header + 4 * capacity)),
-                'Unpublished actor record words')
-            sequences.append(rows)
-        _need(len(shared_bases) == 1, 'Actors disagree on actual shared base')
-        _need(
-            all([r['site_id']
-                 for r in rows] == [r['site_id'] for r in sequences[0]]
-                for rows in sequences),
-            'Divergent actor paths need a richer dynamic participation model')
-        result.append(
-            dict(program=expected_programs[program],
-                 physical_slot=program,
-                 shared_base=shared_bases.pop(),
-                 actors=sequences))
-    return dict(programs=result,
-                sites=sites,
-                shared_bytes=metadata['shared_bytes'],
-                raw_sha256=hashlib.sha256(allocation).hexdigest())
 
 
 def _ranges(footprint, base):
