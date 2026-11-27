@@ -470,9 +470,11 @@ def check_timeline_bundle(bundle, output):
             assert boundaries and all(key in views['execution']
                                       for key in boundaries)
             start, duration, _ = views['pipeline'][stage['id']]
-            end_start, end_duration, _ = views['execution'][boundaries[-1]]
-            assert start == views['execution'][boundaries[0]][0]
-            assert start + duration == end_start + end_duration
+            members = [views['execution'][key] for key in boundaries]
+            assert start == min(member_start for member_start, _, _ in members)
+            assert start + duration == max(
+                member_start + member_duration
+                for member_start, member_duration, _ in members)
         summary.append(
             dict(capture=scope['capture'],
                  shared_events=len(views['execution']),
