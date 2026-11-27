@@ -1510,15 +1510,9 @@ def _get_mode_str(backend: str, mode: Optional[Union[str, BaseMode]]) -> str:
     return str(mode) if mode else ""
 
 
-def _automatic_backend(backend=None, *, public_detail=False):
-    """Route the public automatic path to a supported instrumented backend."""
+def _automatic_backend(backend=None):
+    """Route the legacy automatic observations path."""
     backend = backend or _select_backend()
-    if public_detail and _is_tianshu_backend(backend):
-        return "tianshu"
-    if public_detail and _is_mthreads_backend(backend):
-        return "mthreads"
-    if public_detail and backend in {"amd", "rocm", "roctracer"}:
-        return "roctracer"
     if backend in {"cupti", "nvidia", "cuda", "instrumentation"}:
         return "instrumentation"
     if _is_cann_backend(backend) or _is_enflame_backend(
@@ -1578,42 +1572,6 @@ def _timeline_record_budget(detail, value):
         raise ValueError(
             'timeline_record_capacity must be an integer in 1..32768')
     return value
-
-
-def _timeline_capacity_limit(backend):
-    if _uses_native_ir_backend(backend):
-        return 32768
-    if _is_cann_backend(backend) or _is_enflame_backend(backend):
-        return 16384
-    return 4096
-
-
-def _ir_timeline_capture(backend, *, level, sites, capacity, common_policy):
-    from .observations import ObservationRequest
-
-    if _is_cann_backend(backend):
-        from .timeline_ascend import AscendTimelineCollector
-        collector = AscendTimelineCollector(record_capacity=capacity)
-        default_capacity = 2048
-    else:
-        from .timeline_enflame import EnflameTimelineCollector
-        collector = EnflameTimelineCollector()
-        default_capacity = 512
-    request = ObservationRequest(
-        programs=None,
-        program_policy='runtime_first_last',
-        automatic=True,
-        detail_level=level,
-        include_phase_context=common_policy is not None,
-        common_policy_sha256=(common_policy['common_policy_sha256']
-                              if common_policy else None),
-        record_fields=tuple(common_policy['record_fields'])
-        if common_policy else None,
-        max_sites=sites,
-        max_events_per_instance=default_capacity
-        if capacity is None else capacity,
-    )
-    return collector, request
 
 
 def _detail_settings(mode, detail, max_sites, capacity, observation_request):
@@ -1753,6 +1711,7 @@ def start(
         from flagtree.debugger.observation_plan import policy_request
         common_request = policy_request(detail_level, max_sites=timeline_sites)
     timeline_collector = None
+    detail_backend = None
     if ((timeline and _active_sessions) or any(
             state.get('detail') == 'timeline'
             for state in _active_sessions.values())):
@@ -1764,22 +1723,23 @@ def start(
                 'Timeline automatic mode cannot use an explicit mode/request')
         if hook not in (None, 'instrumentation'):
             raise ValueError('Timeline requires the instrumentation hook')
-        backend = _automatic_backend(backend,
-                                     public_detail=detail_config is not None)
-        limit = _timeline_capacity_limit(backend)
+        from .timeline_backends import select_detail_backend
+        driver = triton.runtime.driver.active
+        detail_backend = select_detail_backend(
+            driver.get_current_target(), driver, backend,
+            public=detail_config is not None)
+        backend = detail_backend.profiler_backend(backend)
+        limit = detail_backend.capacity
         if timeline_capacity is not None and timeline_capacity > limit:
             raise ValueError(
                 f'timeline_record_capacity exceeds {backend} limit of {limit}')
-        if backend == 'instrumentation':
+        if detail_backend.uses_debugger_launch:
+            observation_request = detail_backend.debugger_request(
+                level=detail_level, sites=timeline_sites,
+                capacity=timeline_capacity, common_request=common_request)
+        elif backend == 'instrumentation':
             from .mode import Default
             mode = Default(buffer_size=32768)
-        elif _is_cann_backend(backend) or _is_enflame_backend(backend):
-            timeline_collector, observation_request = _ir_timeline_capture(
-                backend,
-                level=detail_level,
-                sites=timeline_sites,
-                capacity=timeline_capacity,
-                common_policy=common_request)
         hook = 'instrumentation'
     if detail == "auto":
         if observation_request is not None or mode is not None:
@@ -1853,11 +1813,9 @@ def start(
                                      or ir_default_for_triton))
     use_native_instrumentation_hook = backend == "instrumentation" or (
         hook == "instrumentation" and not shared_ir_backend)
-    if timeline and (backend == "roctracer" or _is_metax_backend(backend) or
-                     _is_hcu_backend(backend) or _is_tianshu_backend(backend)
-                     or _is_mthreads_backend(backend)):
-        use_instrumentation_hook = False
-        use_native_instrumentation_hook = True
+    if detail_backend is not None:
+        use_instrumentation_hook = detail_backend.uses_debugger_launch
+        use_native_instrumentation_hook = not use_instrumentation_hook
     if use_instrumentation_hook and (_is_cann_backend(backend)
                                      or _is_enflame_backend(backend)):
         from flagtree.debugger.graph_guard import require_eager
@@ -1934,7 +1892,8 @@ def start(
     bundle_output = None
     bundle_created = False
     try:
-        if timeline_collector is not None:
+        if detail_backend is not None and detail_backend.uses_debugger_launch:
+            timeline_collector = detail_backend.create(record_capacity=timeline_capacity)
             prepare_clock = getattr(timeline_collector,
                                     'prepare_clock_calibration', None)
             if prepare_clock is not None:
@@ -1977,21 +1936,8 @@ def start(
             HookManager.register(LaunchHook(), session)
         if use_native_instrumentation_hook:
             if timeline:
-                if backend == "roctracer":
-                    from .hooks.timeline_amd import AmdTimelineHook as TimelineHook
-                elif _is_hcu_backend(backend):
-                    from .hooks.timeline_hcu import HcuTimelineHook as TimelineHook
-                elif _is_metax_backend(backend):
-                    from .hooks.timeline_metax import MetaxTimelineHook as TimelineHook
-                elif _is_tianshu_backend(backend):
-                    from .hooks.timeline_tianshu import TianshuTimelineHook as TimelineHook
-                elif _is_mthreads_backend(backend):
-                    from .hooks.timeline_mthreads import MthreadsTimelineHook as TimelineHook
-                else:
-                    from .hooks.timeline_late import LateTimelineHook as TimelineHook
-                native_hook = TimelineHook(mode,
-                                           observation_plan=observation_plan,
-                                           staging_base=name)
+                native_hook = detail_backend.create(
+                    mode, observation_plan=observation_plan, staging_base=name)
             else:
                 native_hook = InstrumentationHook(
                     mode, observation_plan=observation_plan)

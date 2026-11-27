@@ -7,6 +7,7 @@ Profile correctness tests involving GPU kernels should be placed in `test_profil
 import json
 import flagtree.profiler as profiler
 import pathlib
+from types import SimpleNamespace
 import pytest
 import triton
 from flagtree.profiler.hooks.hook import HookManager
@@ -338,3 +339,26 @@ def test_throw(tmp_path: pathlib.Path):
         profiler.finalize()
     assert "Session has not been initialized: " + str(session_id +
                                                       1) in deactivate_error
+
+
+@pytest.mark.parametrize("driver_backend, expected", [("hcu", "hcu"),
+                                                       ("amd", "roctracer")])
+def test_detail_resolves_hip_driver(driver_backend, expected):
+    from flagtree.profiler.timeline_backends import select_detail_backend
+
+    target = SimpleNamespace(backend="hip", arch="gfx938")
+    driver = type("HIPDriver", (), {
+        "__module__": f"triton.backends.{driver_backend}.driver"
+    })()
+    assert select_detail_backend(target, driver, None,
+                                 public=True).backend == expected
+    with pytest.raises(ValueError, match="active"):
+        select_detail_backend(target, driver, "cuda", public=True)
+
+
+def test_detail_rejects_unknown_hip_driver():
+    from flagtree.profiler.timeline_backends import select_detail_backend
+
+    with pytest.raises(ValueError, match="cannot select a recorder"):
+        select_detail_backend(SimpleNamespace(backend="hip"), object(), None,
+                              public=True)

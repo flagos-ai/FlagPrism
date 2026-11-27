@@ -180,7 +180,7 @@ class EnflameTimelineTransport:
 
 class EnflameTimelineCollector(TimelineInstrumentationMixin):
 
-    def __init__(self):
+    def __init__(self, record_capacity=None):
         from flagtree.debugger.gcu_timeline import tool_identity
         self._execution_tool_identity = tool_identity()
         self._init_timeline_state(EnflameTimelineTransport(), guard_bytes=128)
