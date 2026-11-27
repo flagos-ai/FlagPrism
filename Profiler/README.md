@@ -29,6 +29,19 @@ Detail relies on the backend's compiler and runtime integration, and
 supported observation scopes and fields vary by backend.
 On NVIDIA, both levels capture the full thread block for each selected CTA
 using the block dimensions from the compiled kernel.
+
+On Ascend, the late observer and structure indexer use upstream LLVM 15 in
+separate processes. Install both alongside the isolated Profiler package, with
+`opt-15` on `PATH`. Set `PROFILER_PACKAGE_DIR` to the installed
+`flagtree/profiler` directory and use the LLVM 15 CMake package directory for
+`LLVM_DIR`.
+
+```bash
+cmake -S Profiler/llvm -B build/ascend-observer -DLLVM_DIR=/path/to/llvm-15/lib/cmake/llvm
+cmake --build build/ascend-observer -j
+cmake --install build/ascend-observer --prefix "$PROFILER_PACKAGE_DIR"
+```
+
 Pass the capture directory to the viewer.
 
 ```bash
