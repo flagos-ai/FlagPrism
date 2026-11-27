@@ -87,6 +87,18 @@ L2 默认超时 600 秒，其余阶段及普通执行补跑为 180 秒；`--time
 
 `passed_api_ids` / `passed_operator_families` 包含按政策放行的 WARNING；实际采集成功请查看 PASS 数量。
 
+在昇腾验收原生设备时间时，显式使用已有的 CANN 活动路径：
+
+```bash
+FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1 \
+  python3 test.py --stages profiler --devices "$device" \
+  --torch-extension torch_npu --profiler-backend cann \
+  --ops add,addmm,sum,softmax --min-ops 4
+```
+
+普通 `hook="triton"` 会话默认采集 IR 观测。上面的测试要求匹配实际 Triton launch
+的设备 kernel 时间。使用隔离 SDK 的 Python 启动器时，用同一启动器运行 `test.py`。
+
 ## 专项回归
 
 `--stages detail` 在同一进程中依次运行 Detail 1→2→1。每次重新生成固定输入，
