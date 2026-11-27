@@ -109,8 +109,8 @@ def _run(tmp_path,
         if unavailable == "timeout":
             raise runner.subprocess.TimeoutExpired("probe", 1)
         return SimpleNamespace(
-            returncode=1 if unavailable == "error" else 0,
-            stdout="False\n" if unavailable else "True\n",
+            returncode=1 if unavailable else 0,
+            stdout="",
             stderr="Import failed" if unavailable == "error" else "")
 
     monkeypatch.setattr(runner.subprocess, "run", probe)
