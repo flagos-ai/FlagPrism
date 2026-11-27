@@ -172,11 +172,14 @@ class FlagPrismBuildConfig:
             for source, destination in native_modules:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
-            tool = flagtree_root / 'debugger/_bin/gcu-timeline'
-            if tool.is_file():
-                target = self.root / 'Debugger/python/flagtree_debugger/_bin/gcu-timeline'
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(tool, target)
+            for component in ("Debugger", "Profiler"):
+                name = component.lower()
+                destination = (self.root / component / "python" /
+                               f"flagtree_{name}" / "_bin")
+                for executable in (flagtree_root / name /
+                                   "_bin").glob("*-timeline"):
+                    destination.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(executable, destination / executable.name)
 
     def package_dirs(self) -> tuple[tuple[str, str], ...]:
         if not self.enabled:

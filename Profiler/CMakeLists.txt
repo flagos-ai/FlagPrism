@@ -218,6 +218,9 @@ endif()
 # FlagPrism end
 add_subdirectory("${PROFILER_COMMON_DIR}")
 add_subdirectory("${PROFILER_SRC_DIR}")
+if(LLVM_PACKAGE_VERSION AND NOT FLAGPRISM_BACKEND MATCHES "^(ascend|enflame)$")
+  add_subdirectory(Dialect/tools)
+endif()
 if(FLAGTREE_PROFILER_STANDALONE)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/Dialect"
                    "${CMAKE_CURRENT_BINARY_DIR}/Profiler/Dialect")
