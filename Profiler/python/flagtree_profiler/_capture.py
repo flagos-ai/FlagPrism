@@ -274,16 +274,15 @@ def run_capture(args, target_args, execute):
         context = metadata_snapshot(context)
     output.mkdir(parents=True, exist_ok=False)
     stage = tempfile.mkdtemp(prefix="flagprism-capture-")
-    from ._deadline import phase
+    from ._deadline import phase, worker_command
     phase('startup', output=str(output), staging=stage)
     try:
         base = str(Path(stage) / "capture")
         counters = None
         if args.counters:
             child = [
-                sys.executable, "-m", f"{__package__}.cli", "--backend",
-                args.backend, "--name", base, "--context", args.context,
-                "--data", args.data
+                "--backend", args.backend, "--name", base, "--context",
+                args.context, "--data", args.data
             ]
             if args.mode:
                 child += ["--mode", args.mode]
@@ -298,7 +297,8 @@ def run_capture(args, target_args, execute):
             if getattr(args, "observation_request", None):
                 child += ["--observation-request", args.observation_request]
             child += target_args
-            counters = backend.collect_counters(child,
+            command = worker_command(f"{__package__}.cli", child)
+            counters = backend.collect_counters(command,
                                                 output / "raw",
                                                 metrics=args.counter_metrics,
                                                 replay_mode=args.replay_mode,

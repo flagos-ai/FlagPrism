@@ -57,6 +57,26 @@ remain gaps. A measured wait has recorded entry and exit timestamps.
 
 Omit `--views both` for a standalone HTML file.
 
+The CLI selects the current runtime device by default. Use `--device` to
+select an explicit device for supported backends, and use the same device in
+the workload. The Detail CLI supervises compilation and export. Adjust the
+default deadlines of 120 s for compilation and 60 s for export with
+`--compile-timeout` and `--export-timeout`.
+
+For existing capture scripts, `--detail auto` selects source-linked
+observations and `--detail timeline` selects the internal timeline.
+`--timeline-max-sites` bounds the number of optional logical sites used by
+timeline mode. An advanced caller can supply a typed JSON
+`--observation-request` or attach workload context with `--metadata`.
+Discover the accepted arguments with `flagtree-profiler --help`.
+
+External hardware counters are opt-in via `--counters` and can be selected
+with a comma-separated `--counter-metrics` list. Enflame uses TCU with
+`--replay-mode none` by default and accepts explicit application replay.
+Ascend uses msprof with explicit `--replay-mode independent`. Counter
+reports identify their collection scope because replay data may come from a
+separate invocation.
+
 ## Installation
 
 FlagTree Profiler is maintained in the `FlagPrism` submodule and bundled into the
