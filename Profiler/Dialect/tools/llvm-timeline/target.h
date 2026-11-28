@@ -3,32 +3,106 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Module.h"
+#include "llvm/TargetParser/Triple.h"
 
 namespace {
 using namespace llvm;
 
 #if defined(FLAGPRISM_MTHREADS_RECORDER)
+constexpr StringLiteral KernelSpelling = "mtgpu_kernel";
 constexpr const char *RecorderBackend = "mthreads";
 constexpr const char *NativePayloadBinding = "existing_mthreads_payload_v1";
 #elif defined(FLAGPRISM_TIANSHU_RECORDER)
+constexpr StringLiteral KernelSpelling = "iluvatar_kernel";
 constexpr const char *RecorderBackend = "tianshu";
 constexpr const char *NativePayloadBinding = "existing_tianshu_payload_v1";
 #elif defined(FLAGPRISM_AMD_RECORDER)
+constexpr StringLiteral KernelSpelling = "";
 constexpr const char *RecorderBackend = "amd";
 constexpr const char *NativePayloadBinding = "existing_amd_payload_v1";
 #elif defined(FLAGPRISM_HCU_RECORDER)
+constexpr StringLiteral KernelSpelling = "";
 constexpr const char *RecorderBackend = "hcu";
 constexpr const char *NativePayloadBinding = "existing_hcu_payload_v1";
-#else
+#elif defined(FLAGPRISM_METAX_RECORDER)
+constexpr StringLiteral KernelSpelling = "metaxgpu_kernel";
 constexpr const char *RecorderBackend = "metax";
 constexpr const char *NativePayloadBinding = "existing_metax_payload_v1";
+#else
+#error "Select an LLVM recorder target"
 #endif
 
 #if defined(FLAGPRISM_AMD_RECORDER) || defined(FLAGPRISM_HCU_RECORDER)
 constexpr StringLiteral DispatchIntrinsic = "llvm.amdgcn.dispatch.ptr";
-#elif !defined(FLAGPRISM_MTHREADS_RECORDER) && !defined(FLAGPRISM_TIANSHU_RECORDER)
+#elif !defined(FLAGPRISM_MTHREADS_RECORDER) &&                                 \
+    !defined(FLAGPRISM_TIANSHU_RECORDER)
 constexpr StringLiteral DispatchIntrinsic = "llvm.mxc.dispatch.ptr";
 #endif
+
+#if defined(FLAGPRISM_HCU_RECORDER) || defined(FLAGPRISM_AMD_RECORDER)
+constexpr auto KernelConvention = CallingConv::AMDGPU_KERNEL;
+#else
+constexpr auto KernelConvention = CallingConv::PTX_Kernel;
+#endif
+#ifdef FLAGPRISM_METAX_RECORDER
+constexpr bool RequiresEventPlan = false;
+#else
+constexpr bool RequiresEventPlan = true;
+#endif
+
+inline bool matchesTarget(const Module &module) {
+  const auto triple = Triple(module.getTargetTriple()).str();
+#if defined(FLAGPRISM_HCU_RECORDER) || defined(FLAGPRISM_AMD_RECORDER)
+  return triple == "amdgcn-amd-amdhsa";
+#elif defined(FLAGPRISM_MTHREADS_RECORDER)
+  return (triple.empty() || triple == "mtgpu-mt-musa") &&
+         module.getNamedMetadata("musa.annotations");
+#elif defined(FLAGPRISM_TIANSHU_RECORDER)
+  return triple == "bi-iluvatar-ilurt";
+#else
+  return triple == "mxc-metax-macahca";
+#endif
+}
+
+inline void prepareKernelABI(Function &function) {
+#if defined(FLAGPRISM_HCU_RECORDER) || defined(FLAGPRISM_AMD_RECORDER)
+  // The post-O3 recorder reads dispatch inputs that the original kernel may
+  // have discarded.
+  for (StringRef name : {"amdgpu-no-dispatch-ptr", "amdgpu-no-workgroup-id-x",
+                         "amdgpu-no-workgroup-id-y", "amdgpu-no-workgroup-id-z",
+                         "amdgpu-no-workitem-id-x"})
+    function.removeFnAttr(name);
+#endif
+}
+
+inline std::string blockDimensions(const Function &function) {
+#if defined(FLAGPRISM_MTHREADS_RECORDER)
+  for (const MDNode *annotation :
+       function.getParent()->getNamedMetadata("musa.annotations")->operands()) {
+    if (annotation->getNumOperands() != 3)
+      continue;
+    auto *owner = dyn_cast_or_null<ValueAsMetadata>(annotation->getOperand(0));
+    auto *key = dyn_cast_or_null<MDString>(annotation->getOperand(1));
+    auto *value = mdconst::dyn_extract<ConstantInt>(annotation->getOperand(2));
+    if (owner && owner->getValue() == &function && key &&
+        key->getString() == "maxntidx" && value)
+      return std::to_string(value->getZExtValue());
+  }
+  return {};
+#elif defined(FLAGPRISM_TIANSHU_RECORDER)
+  if (!function.hasFnAttribute("nvvm.reqntid"))
+    return {};
+  return function.getFnAttribute("nvvm.reqntid").getValueAsString().str();
+#else
+  StringRef key = KernelConvention == CallingConv::AMDGPU_KERNEL
+                      ? "amdgpu-flat-work-group-size"
+                      : "metaxgpu-flat-work-group-size";
+  if (!function.hasFnAttribute(key))
+    return {};
+  auto range = function.getFnAttribute(key).getValueAsString();
+  return range.rsplit(',').second.trim().str() + ",1,1";
+#endif
+}
 
 inline Value *reg(IRBuilder<> &b, Module &m, StringRef name) {
   StringRef suffix =
@@ -85,6 +159,32 @@ inline Value *reg(IRBuilder<> &b, Module &m, StringRef name) {
                       block);
 #endif
 }
+inline std::pair<Value *, Value *> gridExtents(IRBuilder<> &b, Module &module,
+                                               Value *ntx, Value *nty) {
+#if defined(FLAGPRISM_TIANSHU_RECORDER) || defined(FLAGPRISM_MTHREADS_RECORDER)
+  return {b.CreateZExt(reg(b, module, "llvm.nvvm.read.ptx.sreg.nctaid.x"),
+                       b.getInt64Ty()),
+          b.CreateZExt(reg(b, module, "llvm.nvvm.read.ptx.sreg.nctaid.y"),
+                       b.getInt64Ty())};
+#else
+  // Dispatch extents are uint32. Widen before ceil division so a
+  // legal non-multiple extent near UINT32_MAX cannot wrap on addition.
+  Value *packet = b.CreateCall(module.getOrInsertFunction(
+      DispatchIntrinsic,
+      FunctionType::get(PointerType::get(b.getContext(), 4), false)));
+  auto headerGridExtent = [&](unsigned dim, Value *blockExtent) {
+    Value *at = b.CreateGEP(b.getInt8Ty(), packet, b.getInt64(12 + dim * 4));
+    Value *extent =
+        b.CreateZExt(b.CreateLoad(b.getInt32Ty(), at), b.getInt64Ty());
+    Value *block = b.CreateZExt(blockExtent, b.getInt64Ty());
+    return b.CreateUDiv(b.CreateAdd(extent, b.CreateSub(block, b.getInt64(1))),
+                        block);
+  };
+  auto *nx = headerGridExtent(0, ntx);
+  return {nx, headerGridExtent(1, nty)};
+#endif
+}
+
 inline Value *readClock(IRBuilder<> &b, ArrayRef<Value *> dependencies = {}) {
   for (Value *dependency : dependencies) {
     unsigned bits = dependency->getType()->getIntegerBitWidth();

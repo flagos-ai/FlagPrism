@@ -1725,18 +1725,22 @@ def start(
             raise ValueError('Timeline requires the instrumentation hook')
         from .timeline_backends import select_detail_backend
         driver = triton.runtime.driver.active
-        detail_backend = select_detail_backend(
-            driver.get_current_target(), driver, backend,
-            public=detail_config is not None)
+        detail_backend = select_detail_backend(driver.get_current_target(),
+                                               driver,
+                                               backend,
+                                               public=detail_config
+                                               is not None)
         backend = detail_backend.profiler_backend(backend)
         limit = detail_backend.capacity
         if timeline_capacity is not None and timeline_capacity > limit:
             raise ValueError(
                 f'timeline_record_capacity exceeds {backend} limit of {limit}')
-        if detail_backend.uses_debugger_launch:
-            observation_request = detail_backend.debugger_request(
-                level=detail_level, sites=timeline_sites,
-                capacity=timeline_capacity, common_request=common_request)
+        if detail_backend.debugger_launch is not None:
+            observation_request = detail_backend.debugger_launch.request(
+                level=detail_level,
+                sites=timeline_sites,
+                capacity=timeline_capacity,
+                common_request=common_request)
         elif backend == 'instrumentation':
             from .mode import Default
             mode = Default(buffer_size=32768)
@@ -1768,7 +1772,7 @@ def start(
         observation_plan.update(common_request)
     if timeline_capacity is not None:
         observation_plan['record_capacity'] = timeline_capacity
-    if observation_request is not None:
+    if observation_request is not None and detail_backend is None:
         from .observations import ObservationRequest
         if isinstance(observation_request, dict):
             observation_request = ObservationRequest.from_dict(
@@ -1814,7 +1818,7 @@ def start(
     use_native_instrumentation_hook = backend == "instrumentation" or (
         hook == "instrumentation" and not shared_ir_backend)
     if detail_backend is not None:
-        use_instrumentation_hook = detail_backend.uses_debugger_launch
+        use_instrumentation_hook = detail_backend.debugger_launch is not None
         use_native_instrumentation_hook = not use_instrumentation_hook
     if use_instrumentation_hook and (_is_cann_backend(backend)
                                      or _is_enflame_backend(backend)):
@@ -1885,25 +1889,13 @@ def start(
     if not _active_sessions:
         LaunchHook.reset_capture()
     set_profiling_on()
-    instrumentation_activated = use_instrumentation_hook and not instrumentation_was_active
+    instrumentation_activated = False
     session = None
     native_hook = None
     staging = None
     bundle_output = None
     bundle_created = False
     try:
-        if detail_backend is not None and detail_backend.uses_debugger_launch:
-            timeline_collector = detail_backend.create(record_capacity=timeline_capacity)
-            prepare_clock = getattr(timeline_collector,
-                                    'prepare_clock_calibration', None)
-            if prepare_clock is not None:
-                prepare_clock()
-        if instrumentation_activated:
-            _activate_instrumentation(backend,
-                                      observation_request,
-                                      clear_runs=not ir_session_exists)
-            if timeline_collector is not None:
-                timeline_collector.activate()
         if bundle_requested:
             bundle_output = Path(name).expanduser().resolve()
             existing = next((state for state in _active_sessions.values()
@@ -1916,6 +1908,20 @@ def start(
                 bundle_created = True
                 staging = tempfile.mkdtemp(prefix="flagprism-session-")
                 name = str(Path(staging) / "capture")
+        if detail_backend is not None and detail_backend.debugger_launch is not None:
+            timeline_collector = detail_backend.create(
+                staging_base=name, record_capacity=timeline_capacity)
+            prepare_clock = getattr(timeline_collector,
+                                    'prepare_clock_calibration', None)
+            if prepare_clock is not None:
+                prepare_clock()
+        if use_instrumentation_hook and not instrumentation_was_active:
+            instrumentation_activated = True
+            _activate_instrumentation(backend,
+                                      observation_request,
+                                      clear_runs=not ir_session_exists)
+            if timeline_collector is not None:
+                timeline_collector.activate()
         session = profiler_native.start(
             name,
             context,

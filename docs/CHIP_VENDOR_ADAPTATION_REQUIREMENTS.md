@@ -408,7 +408,11 @@ Detail 通过 [DetailBackend](../Profiler/python/flagtree_profiler/timeline_back
 | 插桩 | 按计划生成目标代码，保留计划、二进制、记录布局和 ABI 的关联 |
 | 解码 | 将实际回读的记录转换为带来源、执行单元、时钟域和完整性状态的标准事件。等待区间需要对应的两个端点 |
 
-[海光](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)复用 LLVM 编译、会话和解码流程，选用 HIP transport，并为宿主提供优化后阶段和 scratch 启动校验。调整一条目标指令的识别时，应在原生 recorder 的目标实现中修改该规则。SDK 不同时，只替换实际不同的设备分配、初始化、完成和读回操作。昇腾和燧原用现有 Debugger 隐藏参数，公共启动代码管理 invocation 和缓冲归属。
+[海光](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)复用 LLVM 编译、会话和解码流程，选用 HIP transport，并为宿主提供优化后阶段和 scratch 启动校验。
+
+调整一条矩阵或同步指令的识别时，在 [native_ops.h](../Profiler/Dialect/tools/llvm-timeline/native_ops.h) 中修改对应规则。目标 ABI、执行坐标与时钟位于 [target.h](../Profiler/Dialect/tools/llvm-timeline/target.h)，SDK 的 LLVM 文本兼容处理位于 [ir_compat.h](../Profiler/Dialect/tools/llvm-timeline/ir_compat.h)。SDK 不同时，只替换实际不同的设备分配、初始化、完成和读回操作。
+
+复用 Debugger 隐藏参数时，在注册项设置 `debugger_launch=DebuggerLaunch(default_capacity=512)`（以燧原为例）。公共启动代码管理 invocation 和缓冲归属。
 
 ## 7. 验证
 

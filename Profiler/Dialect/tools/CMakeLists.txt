@@ -40,10 +40,8 @@ foreach(backend IN ITEMS metax hcu amd mthreads tianshu)
   if(FLAGPRISM_BACKEND STREQUAL backend OR FLAGPRISM_BACKEND STREQUAL "all")
     set(recorder "${backend}-timeline")
     flagprism_add_recorder(${recorder} llvm-timeline/recorder.cpp)
-    if(NOT backend STREQUAL "metax")
-      string(TOUPPER "${backend}" backend_definition)
-      target_compile_definitions(flagprism-${recorder} PRIVATE
-        FLAGPRISM_${backend_definition}_RECORDER)
-    endif()
+    string(TOUPPER "${backend}" backend_definition)
+    target_compile_definitions(flagprism-${recorder} PRIVATE
+      FLAGPRISM_${backend_definition}_RECORDER)
   endif()
 endforeach()

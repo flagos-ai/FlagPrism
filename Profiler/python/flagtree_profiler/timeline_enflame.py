@@ -179,10 +179,12 @@ class EnflameTimelineTransport:
 
 class EnflameTimelineCollector(DebuggerTimelineCollector):
 
-    def __init__(self, record_capacity=None):
+    def __init__(self, *, staging_base, record_capacity=None):
         from flagtree.debugger.gcu_timeline import tool_identity
         self._execution_tool_identity = tool_identity()
-        self._init_timeline_state(EnflameTimelineTransport(), guard_bytes=128)
+        super().__init__(EnflameTimelineTransport(),
+                         staging_base,
+                         guard_bytes=128)
         self._clock_anchors = None
         self._clock_initial_sha = None
         self._clock_file = 'clock/enflame-window-v3.json'

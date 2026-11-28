@@ -226,10 +226,7 @@ class LateTimelineHook(InstrumentationHook):
                              metadata['late_metadata_group'],
                              metadata['binary_id'])
         directory = self._late_base.with_suffix('.timeline').resolve()
-        deadline = time.monotonic() + 60
-        for identity in tuple(self.timeline_pool.invocation_ids):
-            if self.timeline_pool.completion_ready_now(identity):
-                self._retain_timeline_original(identity, directory, deadline)
+        self._retain_completed(directory)
 
     def _decode_timeline_original(self, identity, directory, deadline):
         from ..timeline_nvidia_late_raw import decode_late_raw

@@ -107,7 +107,30 @@ def to_cpu(value, torch):
     return value
 
 
-def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
+def check_store_tiles(tiles, expected):
+    import numpy as np
+
+    # Each program stores one contiguous tile. Only the final tile has masked lanes.
+    assert tiles, "Missing L2 store values"
+    width = next(iter(tiles.values())).size
+    assert width > 0
+    count = (expected.size + width - 1) // width
+    assert set(tiles) == set(range(count)), "Incomplete L2 store coverage"
+    ordered = [tiles[i] for i in range(count)]
+    assert all(t.shape == (width, ) and t.dtype == expected.dtype
+               for t in ordered)
+    np.testing.assert_array_equal(np.concatenate(ordered)[:expected.size],
+                                  expected,
+                                  err_msg="L2 stored output")
+
+
+def check_reports(stage,
+                  tool,
+                  base,
+                  launched,
+                  level=1,
+                  matrix_inputs=None,
+                  expected_store=None):
     if stage == "debugger":
         runs = tool.take_exported_runs()
         assert runs, "No exported debugger runs"
@@ -141,6 +164,7 @@ def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
                     if matrix_inputs and row.get("mlirOpName") == "tt.load"
                     and row.get("statementResultName") in matrix_inputs
                 }
+                store_tiles = {}
                 for artifact in artifacts:
                     tensor = np.load(artifact["path"], allow_pickle=False)
                     assert tensor.size > 0, "Empty L2 tensor"
@@ -148,6 +172,12 @@ def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
                             ), "L2 tensor shape mismatch"
                     assert (tensor.nbytes == artifact["payload_length"]
                             ), "L2 tensor payload size mismatch"
+                    if (expected_store is not None
+                            and artifact["kind"] == "value"
+                            and artifact["source"] == "store_value"):
+                        instance = artifact["logical_instance_id"]
+                        assert instance not in store_tiles, "Duplicate L2 store tile"
+                        store_tiles[instance] = tensor
                     name = matrix_loads.get(artifact["op_id"])
                     if name is not None and artifact["kind"] == "value":
                         instance = artifact["logical_instance_id"]
@@ -157,6 +187,8 @@ def check_reports(stage, tool, base, launched, level=1, matrix_inputs=None):
                             expected_input,
                             err_msg=f"L2 input {name}, instance {instance}")
                         verified_inputs.add((name, instance))
+                if expected_store is not None:
+                    check_store_tiles(store_tiles, expected_store)
                 full_value_records += len(full_records)
             else:
                 assert any(r["record_kind"] in (
@@ -453,9 +485,12 @@ def worker(args):
                     name: reference[key].reshape(-1, 256).numpy()
                     for name, key in (("a", "x"), ("b", "y"))
                 }
+            expected_store = None
+            if stage == "debugger" and args.level == 2 and case["op"] == "add":
+                expected_store = expected.numpy()
             result.update(
                 check_reports(stage, tool, base, launched, args.level,
-                              matrix_inputs))
+                              matrix_inputs, expected_store))
         result.update(status="PASS", launched_kernels=launched)
     except Exception as error:
         result.update(error=str(error), traceback=traceback.format_exc())

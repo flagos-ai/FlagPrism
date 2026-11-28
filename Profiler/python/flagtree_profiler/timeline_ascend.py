@@ -158,9 +158,10 @@ def ascend_pending_byte_budget(record_capacity=None):
 
 class AscendTimelineCollector(DebuggerTimelineCollector):
 
-    def __init__(self, record_capacity=None):
-        self._init_timeline_state(
+    def __init__(self, *, staging_base, record_capacity=None):
+        super().__init__(
             AscendTimelineTransport(),
+            staging_base,
             guard_bytes=128,
             max_pending_bytes=ascend_pending_byte_budget(record_capacity))
 

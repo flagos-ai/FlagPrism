@@ -5,30 +5,11 @@ from importlib import import_module
 
 
 @dataclass(frozen=True)
-class DetailBackend:
-    backend: str
-    names: tuple[str, ...]
-    factory: str
-    capacity: int
-    driver_module: str | None = None
-    debugger_capacity: int | None = None
-    public_only: bool = False
+class DebuggerLaunch:
+    """Lower Detail to a Debugger request for the hidden-pointer launch ABI."""
+    default_capacity: int
 
-    @property
-    def uses_debugger_launch(self):
-        return self.debugger_capacity is not None
-
-    def profiler_backend(self, requested):
-        if requested is None or self.public_only or self.backend == 'instrumentation':
-            return self.backend
-        return requested
-
-    def create(self, *args, **kwargs):
-        module, attribute = self.factory.split(':')
-        return getattr(import_module(module, __package__), attribute)(*args,
-                                                                      **kwargs)
-
-    def debugger_request(self, *, level, sites, capacity, common_request):
+    def request(self, *, level, sites, capacity, common_request):
         from .observations import ObservationRequest
 
         return ObservationRequest(
@@ -42,9 +23,30 @@ class DetailBackend:
             record_fields=tuple(common_request['record_fields'])
             if common_request else None,
             max_sites=sites,
-            max_events_per_instance=self.debugger_capacity
+            max_events_per_instance=self.default_capacity
             if capacity is None else capacity,
         )
+
+
+@dataclass(frozen=True)
+class DetailBackend:
+    backend: str
+    names: tuple[str, ...]
+    factory: str
+    capacity: int
+    driver_module: str | None = None
+    debugger_launch: DebuggerLaunch | None = None
+    public_only: bool = False
+
+    def profiler_backend(self, requested):
+        if requested is None or self.public_only or self.backend == 'instrumentation':
+            return self.backend
+        return requested
+
+    def create(self, *args, **kwargs):
+        module, attribute = self.factory.split(':')
+        return getattr(import_module(module, __package__), attribute)(*args,
+                                                                      **kwargs)
 
 
 _BACKENDS = (
@@ -59,11 +61,11 @@ _BACKENDS = (
     DetailBackend('cann', ('ascend', 'npu'),
                   '.timeline_ascend:AscendTimelineCollector',
                   16384,
-                  debugger_capacity=2048),
+                  debugger_launch=DebuggerLaunch(2048)),
     DetailBackend('enflame', ('gcu', 'tops'),
                   '.timeline_enflame:EnflameTimelineCollector',
                   16384,
-                  debugger_capacity=512),
+                  debugger_launch=DebuggerLaunch(512)),
     DetailBackend('roctracer', ('hip', 'amd', 'rocm'),
                   '.hooks.timeline_amd:AmdTimelineHook',
                   4096,

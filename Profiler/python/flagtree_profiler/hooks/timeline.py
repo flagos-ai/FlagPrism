@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import time
@@ -208,20 +209,34 @@ class TimelineInstrumentationMixin:
         self.timeline_pool.finish_submission(identity)
         self._timeline_current.set(None)
 
+    def _abort_owner(self, identity, error):
+        try:
+            self.timeline_pool.abort(identity)
+        except BaseException as cleanup:
+            if error is None:
+                raise
+            note = f'Timeline owner retained: {cleanup!r}'
+            if hasattr(error, 'add_note'):
+                error.add_note(note)
+            else:
+                print(note, file=sys.stderr)
+            return False
+        if identity not in self.timeline_pool.invocation_ids:
+            self._timeline_descriptors.pop(identity, None)
+        return True
+
     def _timeline_abort(self, error=None):
         identity = self._timeline_current.get()
         self._timeline_zero.set(False)
-        if identity is None:
-            return
-        try:
-            self.timeline_pool.abort(identity)
+        if identity is not None and self._abort_owner(identity, error):
             self._timeline_current.set(None)
-        except BaseException as cleanup_error:
-            if error is not None and hasattr(error, 'add_note'):
-                error.add_note('Timeline writer remains retained: ' +
-                               repr(cleanup_error))
-            else:
-                raise
+
+    def _retain_completed(self, directory):
+        # Reclaim completed writers across streams. In-flight writers keep their budget.
+        deadline = time.monotonic() + 60
+        for identity in self.timeline_pool.invocation_ids:
+            if self.timeline_pool.completion_ready_now(identity):
+                self._retain_timeline_original(identity, directory, deadline)
 
     def _retain_timeline_original(self, identity, directory, deadline):
         """Durably retain one owner independently of decoding/visualization."""
@@ -548,6 +563,11 @@ class TimelineInstrumentationMixin:
 class DebuggerTimelineCollector(TimelineInstrumentationMixin):
     """Own and correlate launches that carry a Debugger hidden pointer."""
 
+    def __init__(self, transport, staging_base, **pool_options):
+        self._init_timeline_state(transport, **pool_options)
+        self._timeline_directory = str(
+            Path(staging_base).with_suffix('.timeline').resolve())
+
     def activate(self):
         from flagtree.debugger import register_launch_prepare_hook
         register_launch_prepare_hook(self.prepare_launch)
@@ -619,12 +639,8 @@ class DebuggerTimelineCollector(TimelineInstrumentationMixin):
                           compiled_snapshot=snapshot,
                           **self._launch_evidence(device_api, device)),
         )
-        def abort(identity, error):
-            try:
-                pool.abort(identity)
-            except BaseException as cleanup:
-                error.add_note(f'Timeline owner retained: {cleanup!r}')
 
+        self._retain_completed(Path(self._timeline_directory))
         with self._bind_executable(kernel):
             identity = pool.prepare(plan,
                                     binary_id=kernel.hash,
@@ -637,12 +653,12 @@ class DebuggerTimelineCollector(TimelineInstrumentationMixin):
                 pointer = pool.allocate(identity)
                 pool.mark_submitting(identity)
             except BaseException as error:
-                abort(identity, error)
+                self._abort_owner(identity, error)
                 raise
 
         def submitted(error):
             if error is not None:
-                abort(identity, error)
+                self._abort_owner(identity, error)
                 return
             association = getattr(identity_object,
                                   '_flagprism_invocation_identity', None)
@@ -653,7 +669,7 @@ class DebuggerTimelineCollector(TimelineInstrumentationMixin):
                 error = RuntimeError(
                     f'{self.executable_kind} launch association is unavailable'
                 )
-                abort(identity, error)
+                self._abort_owner(identity, error)
                 raise error
             descriptor['launch'] = copy.deepcopy(association)
             pool.finish_submission(identity)

@@ -68,7 +68,6 @@ class LLVMTimelineHook(LateTimelineHook):
 
     def activate(self):
         from triton.runtime.jit import JITFunction
-        from triton.runtime import _allocation
         from ..flags import set_instrumentation_on
 
         if InstrumentationHook.active_count:
@@ -88,22 +87,19 @@ class LLVMTimelineHook(LateTimelineHook):
             try:
                 return previous_run(jit, *args, **kwargs)
             except BaseException as error:
-                try:
-                    self._timeline_abort(error)
-                except BaseException as cleanup_error:
-                    error.add_note(
-                        f'Timeline launch cleanup failed: {cleanup_error}')
+                self._timeline_abort(error)
                 raise
-
-        previous_allocator = _allocation._profile_allocator.get()
-
-        def restore_allocator():
-            if _allocation._profile_allocator.get() is self.allocator:
-                _allocation.set_profile_allocator(previous_allocator)
 
         with ExitStack() as stack:
             self._install_host(stack, mode, activation)
             if self.install_profile_allocator:
+                from triton.runtime import _allocation
+                previous_allocator = _allocation._profile_allocator.get()
+
+                def restore_allocator():
+                    if _allocation._profile_allocator.get() is self.allocator:
+                        _allocation.set_profile_allocator(previous_allocator)
+
                 _allocation.set_profile_allocator(self.allocator)
                 stack.callback(restore_allocator)
             _replace(stack, JITFunction, 'run', run)
