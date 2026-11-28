@@ -133,9 +133,10 @@ def parse_arguments():
         "--counters",
         action="store_true",
         help=
-        "Enable external hardware counters (TCU on Enflame or msprof on Ascend; off by default)"
+        "Enable external hardware counters (off by default)"
     )
-    parser.add_argument("--counter-metrics", default=None)
+    parser.add_argument("--counter-metrics", default=None,
+                        help="Vendor metric list, or coverage with --replay-mode independent")
     parser.add_argument(
         "--compile-timeout",
         type=int,

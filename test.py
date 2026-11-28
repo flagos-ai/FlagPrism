@@ -639,6 +639,28 @@ def check_timeline_bundle(bundle, output):
     return summary
 
 
+def check_metric_bundle(bundle):
+    """Check the user-facing export against its machine-readable counter records."""
+    report = json.loads((bundle / "report/report.json").read_text())
+    groups = json.loads((bundle / "ai/counters.json").read_text())
+    assert groups and len(groups) == len(report["counter_groups"]), "Incomplete counter export"
+    passes = report["capture"]["external_counters"]["passes"]
+    for i, (group, rendered) in enumerate(zip(groups, report["counter_groups"])):
+        assert group == dict(rendered, id=f"counter-{i}"), "Report and AI counters differ"
+        assert group["scope"] and group["source"]
+        if "collection_pass" in group:
+            assert passes[group["collection_pass"]]["status"] == "available"
+        for metric in group["metrics"]:
+            assert metric["name"] and metric["unit"]
+            assert metric["value"] is None or math.isfinite(metric["value"])
+    for name, state in passes.items():
+        receipt = json.loads((bundle / "raw" / name / "pass.json").read_text())
+        assert receipt == state, f"Pass receipt differs for {name}"
+        if state["status"] == "collection_failed":
+            assert state.get("reason"), f"Missing collector failure reason for {name}"
+    print(f"{len(groups)} metric groups verified across {len(passes)} passes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -651,6 +673,8 @@ def main():
         default=1,
         help="Concurrent workers; --jobs > 1 requires --devices (default: 1)")
     parser.add_argument("--out", type=Path, default=ROOT / "test-results")
+    parser.add_argument("--metric-bundle", type=Path,
+                        help="Validate the standard report of an independent metric coverage run")
     parser.add_argument(
         "--timeline-bundle",
         type=Path,
@@ -701,6 +725,9 @@ def main():
                         help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.metric_bundle:
+        check_metric_bundle(args.metric_bundle)
+        return 0
     if args.timeline_bundle:
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         check_timeline_bundle(args.timeline_bundle, args.out / stamp)

@@ -84,6 +84,25 @@ Ascend uses msprof with explicit `--replay-mode independent`. Counter
 reports identify their collection scope because replay data may come from a
 separate invocation.
 
+To include the available device properties, activity samples and hardware counters
+for your own workload, select the coverage preset. Use `cann`, `hcu`
+or `enflame` as the backend and select the device used by your script.
+
+```bash
+flagtree-profiler -b hcu --device 0 --counters --counter-metrics coverage --replay-mode independent -n run workload.py
+```
+
+This preset runs the script multiple times in fresh processes. Use it with
+workloads that can safely repeat their inputs and side effects. Open
+`run/report/index.html` to inspect the counters, or read `run/ai/counters.json`.
+Each group identifies its source, collection pass and scope. A device activity
+sample covers the card during the sampling window. The report retains the
+other passes if an optional SDK or counter is unavailable. See the collection
+notes and the corresponding `run/raw/<pass>/` receipt for details. On HCU and Ascend,
+add `-k instrumentation` for a Triton kernel's synchronized host window and
+IR memory-byte estimate. The source-level FLOP count in the device pass is
+available for supported ATen operations (`add`, `mm`, and `addmm`).
+
 ## Installation
 
 FlagTree Profiler is maintained in the `FlagPrism` submodule and bundled into the

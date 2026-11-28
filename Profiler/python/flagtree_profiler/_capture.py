@@ -52,6 +52,45 @@ def capture_software(backend=None):
     }
 
 
+def _foreground_metrics(document):
+    """Publish typed foreground observations without inventing device timestamps or joins."""
+    from ._device_metrics import metric
+    from importlib import import_module
+    adapter = capture_backend(document.get("backend")).coverage_module
+    project = getattr(import_module("." + adapter, __package__),
+                      "foreground_metrics", None) if adapter else None
+    for index, row in enumerate(document.get("associations", ())):
+        source, values = row.get("source"), row.get("metrics", {})
+        if source == "flagtree_ir_kernel":
+            metrics = []
+            if "host_duration_ns" in values:
+                metrics.append(
+                    metric("synchronized host window",
+                           values["host_duration_ns"], "ns"))
+            if values.get("op_event_count",
+                          0) > 0 and "memory_access_bytes" in values:
+                metrics.append(
+                    metric(
+                        "estimated memory access",
+                        values["memory_access_bytes"], "B",
+                        "IR access size × vector width × observed record count"
+                    ))
+            scope = "instrumented_kernel_run"
+        elif project:
+            scope, metrics = project(source, values)
+        else:
+            continue
+        if metrics:
+            event = row["runtime_event"]
+            yield dict(name=event["op_name"],
+                       source=source,
+                       scope=scope,
+                       device=event.get("device_id"),
+                       correlation=event.get("correlation_id"),
+                       raw_association=index,
+                       metrics=metrics)
+
+
 def export_capture(base,
                    output,
                    counters=None,
@@ -124,6 +163,9 @@ def _export_capture_impl(base,
         native_task_proof = json.loads(task_identities.read_text())
         document = augment_native_tasks(document, native_task_proof)
     if counters is not None:
+        if counters.get("capture", {}).get("passes"):
+            document.setdefault("counter_groups",
+                                []).extend(_foreground_metrics(document))
         for key in ("counter_groups", "kernel_summaries"):
             document.setdefault(key, []).extend(counters.get(key, []))
         document.setdefault("capture", {})["external_counters"] = counters.get(
@@ -259,11 +301,18 @@ def run_capture(args, target_args, execute):
     if not target_args:
         raise ValueError("Provide a Python script or pytest target")
     backend = capture_backend(args.backend)
-    if args.counters and backend.collect_counters is None:
+    coverage = args.counters and getattr(args, "counter_metrics",
+                                         None) == "coverage"
+    if coverage and (not backend.coverage_module
+                     or args.replay_mode != "independent"):
+        raise ValueError(
+            "Metric coverage requires a supported backend and --replay-mode independent"
+        )
+    if args.counters and not coverage and backend.collect_counters is None:
         raise ValueError(
             f"External counters are not supported by {args.backend}")
     allowed_replay = getattr(backend, 'counter_replay_modes', ())
-    if args.counters and allowed_replay and args.replay_mode not in allowed_replay:
+    if args.counters and not coverage and allowed_replay and args.replay_mode not in allowed_replay:
         raise ValueError(
             f"External counters for {args.backend} require --replay-mode "
             f"{' or '.join(allowed_replay)} (requested {args.replay_mode})")
@@ -279,7 +328,7 @@ def run_capture(args, target_args, execute):
     try:
         base = str(Path(stage) / "capture")
         counters = None
-        if args.counters:
+        if args.counters and not coverage:
             child = [
                 "--backend", args.backend, "--name", base, "--context",
                 args.context, "--data", args.data
@@ -308,17 +357,26 @@ def run_capture(args, target_args, execute):
                                                 })
         else:
             old = os.environ.get(INTERNAL_ENV)
-            original_name = args.name
+            original_name, original_mode = args.name, args.mode
             try:
                 os.environ[INTERNAL_ENV] = "1"
                 args.name = base
+                if coverage and args.mode is None:
+                    mode = backend.coverage_mode
+                    args.mode = mode() if callable(mode) else mode
+                    if args.mode and args.device is not None:
+                        args.mode += f":device_id={args.device}"
                 execute(args, target_args)
             finally:
-                args.name = original_name
+                args.name, args.mode = original_name, original_mode
                 if old is None:
                     os.environ.pop(INTERNAL_ENV, None)
                 else:
                     os.environ[INTERNAL_ENV] = old
+        if coverage:
+            from ._counter_replay import collect
+            counters = collect(backend.coverage_module, args.backend,
+                               args.device, target_args, output / "raw")
         export_capture(base,
                        output,
                        counters,

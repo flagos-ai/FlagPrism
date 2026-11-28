@@ -31,6 +31,75 @@ def _unit(name):
     return "count"
 
 
+def _roofline_groups(path, capture_id, replay_id):
+    """Read the msprof visualization record and skip unrelated binary payloads."""
+    with path.open("rb") as stream:
+        end = os.fstat(stream.fileno()).st_size
+        while stream.tell() < end:
+            header = stream.read(12)
+            length = int.from_bytes(header[:8], "little")
+            if header[10:] != b"ZZ" or not 0 < length <= end - stream.tell():
+                raise ValueError(
+                    f"Invalid visualization record at {stream.tell() - len(header)}"
+                )
+            if header[
+                    8] != 0x0D:  # Record kind; the following byte varies across launches.
+                stream.seek(length, os.SEEK_CUR)
+                continue
+            payload = json.loads(stream.read(length).rstrip(b"\0"))
+            for group in payload["multiple_rooflines"]:
+                for line in group["rooflines"]:
+                    intensity, performance = line["point"]
+                    compute, bandwidth = line["computility"], line["bw"]
+                    if not all(
+                            type(v) in (int,
+                                        float) and math.isfinite(v) and v >= 0
+                            for v in (intensity, performance, compute,
+                                      bandwidth)):
+                        raise ValueError(
+                            "Invalid Roofline model or work point")
+
+                    def percent(value, ceiling):
+                        return 100 * value / ceiling if ceiling > 0 else None
+
+                    rate = performance / intensity if intensity > 0 else None
+                    metrics = [
+                        ("compute upper bound", "Tops/s", compute),
+                        ("bandwidth upper bound", "TB/s", bandwidth),
+                        ("arithmetic intensity", "ops/B", intensity),
+                        ("achieved compute", "Tops/s", performance),
+                        ("achieved bandwidth", "TB/s", rate),
+                        ("compute / model upper bound", "%",
+                         percent(performance, compute)),
+                        ("bandwidth / model upper bound", "%",
+                         percent(rate, bandwidth)
+                         if rate is not None else None),
+                    ]
+                    yield {
+                        "name":
+                        f"Roofline · {group['title']} · {line['bw_name']}",
+                        "scope":
+                        "independent_replay_kernel_model",
+                        "source":
+                        "cann_msprof_op",
+                        "capture_id":
+                        capture_id,
+                        "replay_id":
+                        replay_id,
+                        "compute_mix":
+                        line["computility_name"],
+                        "source_launch_association":
+                        "unassociated",
+                        "metrics": [
+                            dict(name=name,
+                                 unit=unit,
+                                 value=value,
+                                 description=line["computility_name"])
+                            for name, unit, value in metrics
+                        ],
+                    }
+
+
 def import_msprof(path, *, replay_id=None):
     """Import each OPPROF directory separately, preserving actor and raw data.
 
@@ -44,9 +113,12 @@ def import_msprof(path, *, replay_id=None):
     files = sorted(root.rglob("*.csv")) if root.is_dir() else [root]
     groups, raw = [], []
     for file in files:
-        if file.stem not in {
+        # Multi-launch exports append the SDK capture timestamp to each CSV name.
+        section = re.sub(r"_\d+$", "", file.stem)
+        if section not in {
                 "PipeUtilization", "ArithmeticUtilization", "Memory",
-                "MemoryL0", "L2Cache", "ResourceConflictRatio", "OpBasicInfo"
+                "MemoryL0", "MemoryUB", "L2Cache", "ResourceConflictRatio",
+                "OpBasicInfo"
         }:
             continue
         relative = str(file.relative_to(root)) if root.is_dir() else file.name
@@ -56,7 +128,7 @@ def import_msprof(path, *, replay_id=None):
         })
         with file.open(newline="", encoding="utf-8-sig") as stream:
             reader = csv.DictReader(stream)
-            if file.stem == "OpBasicInfo":
+            if section == "OpBasicInfo":
                 for row_index, row in enumerate(reader):
                     groups.append({
                         "name":
@@ -70,7 +142,15 @@ def import_msprof(path, *, replay_id=None):
                         "capture_id":
                         str(file.parent.relative_to(root))
                         if root.is_dir() else file.parent.name,
-                        "metrics": [],
+                        "metrics": [
+                            dict(name=key, unit=unit, value=float(row[key]))
+                            for key, unit in (("Block Dim", "blocks"),
+                                              ("Mix Block Dim", "blocks"),
+                                              ("Current Freq",
+                                               "MHz"), ("Rated Freq", "MHz"),
+                                              ("Task Duration(us)", "µs"))
+                            if row.get(key, "").strip() not in _MISSING
+                        ],
                         "raw_row":
                         row,
                         "row_index":
@@ -112,7 +192,7 @@ def import_msprof(path, *, replay_id=None):
                     })
                 groups.append({
                     "name":
-                    file.stem,
+                    section,
                     "scope":
                     "independent_replay_actor",
                     "source":
@@ -133,12 +213,24 @@ def import_msprof(path, *, replay_id=None):
                     "activity_overlap":
                     "allowed",
                     "measurement_pass":
-                    file.stem,
+                    section,
                     "invocation_identity":
                     "not_reported_by_sdk",
                     "source_launch_association":
                     "unassociated"
                 })
+    notes = []
+    if root.is_dir():
+        for file in sorted(root.rglob("visualize_data.bin")):
+            try:
+                groups.extend(
+                    list(
+                        _roofline_groups(file,
+                                         str(file.parent.relative_to(root)),
+                                         replay_id)))
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                notes.append(
+                    f"{file.relative_to(root)}: Roofline unavailable: {error}")
     if not groups:
         raise ValueError(f"No supported msprof op counter CSVs under {root}")
     devices = {}
@@ -163,6 +255,8 @@ def import_msprof(path, *, replay_id=None):
         1,
         "counter_groups":
         groups,
+        "capture_notes":
+        notes,
         "raw_inputs":
         raw,
         "replay_id":
@@ -305,3 +399,159 @@ def collect_msprof(command,
     finally:
         receipt.setdefault("finished_unix", time.time())
         save()
+
+
+def coverage_passes():
+
+    def collect(command, directory, env, device):
+        # Collect all launches in a short operator workload, up to the SDK limit.
+        return collect_msprof(
+            command,
+            directory / "msprof",
+            env=env,
+            metrics=
+            "ArithmeticUtilization,PipeUtilization,Memory,MemoryUB,L2Cache,Roofline",
+            launch_count=5000,
+            expected_device_id=device)
+
+    return {"msprof": collect}
+
+
+def observe_device(device):
+    import configparser
+    import ctypes
+    from functools import lru_cache, partial
+    import torch
+    import torch_npu  # noqa: F401 - registers torch.npu
+    from ._device_metrics import driver_check, metric, observe, runtime_memory
+
+    runtime = torch.npu
+
+    def platform(index):
+        name = runtime.get_device_name(index)
+        root = Path(
+            os.environ.get("ASCEND_HOME_PATH",
+                           "/usr/local/Ascend/ascend-toolkit/latest"))
+        paths = sorted(root.glob(f"*-linux/data/platform_config/{name}.ini"))
+        if not paths:
+            raise FileNotFoundError(f"No platform_config for {name} in {root}")
+        cfg = configparser.ConfigParser(interpolation=None, strict=False)
+        cfg.read(paths[0])
+        fields = [("SoCInfo", "cube_core_cnt", "Cube cores"),
+                  ("SoCInfo", "vector_core_cnt", "Vector cores"),
+                  ("SoCInfo", "l2_size", "B"), ("AICoreSpec", "l1_size", "B"),
+                  ("AICoreSpec", "ub_size", "B"),
+                  ("AICoreSpec", "ubblock_size", "B")]
+        return [
+            dict(name=name,
+                 source=str(paths[0]),
+                 scope="device_specification",
+                 runtime_device=index,
+                 metrics=[
+                     metric(key, cfg.getint(section, key), unit)
+                     for section, key, unit in fields
+                     if cfg.has_option(section, key)
+                 ])
+        ]
+
+    @lru_cache(maxsize=1)
+    def management(index):
+        try:
+            lib = ctypes.CDLL("libdcmi.so")
+        except OSError:
+            lib = ctypes.CDLL(
+                "/usr/local/Ascend/driver/lib64/driver/libdcmi.so")
+        driver_check(lib.dcmi_init(), "dcmi_init")
+        card, subdevice = ctypes.c_int(), ctypes.c_int()
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        logical = int(visible.split(",")[index]) if visible else index
+        driver_check(
+            lib.dcmi_get_card_id_device_id_from_logicid(
+                ctypes.byref(card), ctypes.byref(subdevice), logical),
+            "dcmi_get_card_id_device_id_from_logicid")
+        return lib, card.value, subdevice.value
+
+    def hbm(index):
+
+        class HbmInfo(ctypes.Structure):
+            _fields_ = [("capacity", ctypes.c_ulonglong),
+                        ("frequency", ctypes.c_uint),
+                        ("used", ctypes.c_ulonglong),
+                        ("temperature", ctypes.c_int),
+                        ("bandwidth_utilization", ctypes.c_uint)]
+
+        lib, card, subdevice = management(index)
+        info = HbmInfo()
+        driver_check(
+            lib.dcmi_get_device_hbm_info(card, subdevice, ctypes.byref(info)),
+            "dcmi_get_device_hbm_info")
+        return [
+            dict(name="HBM",
+                 source="dcmi_get_device_hbm_info",
+                 scope="device_specification",
+                 runtime_device=index,
+                 metrics=[metric("physical capacity", info.capacity, "MB")])
+        ]
+
+    def sample(index):
+        lib, card, subdevice = management(index)
+        metrics = []
+        for key, kind in [("AI Core", 2), ("Vector Core", 12),
+                          ("HBM bandwidth", 10)]:
+            value = ctypes.c_uint()
+            rc = lib.dcmi_get_device_utilization_rate(card, subdevice, kind,
+                                                      ctypes.byref(value))
+            metrics.append(
+                metric(key, None if rc else value.value, "%",
+                       f"DCMI return {rc}" if rc else None))
+        return dict(name="DCMI activity",
+                    source="dcmi_get_device_utilization_rate",
+                    scope="device_sampling_window",
+                    card_id=card,
+                    device_id=subdevice,
+                    metrics=metrics)
+
+    return observe(
+        runtime, device,
+        [platform, hbm, partial(runtime_memory, runtime)], sample)
+
+
+def derived_metrics(groups):
+    """Join replay metadata only to the specification of its identified device."""
+    from ._device_metrics import metric
+    platforms = {
+        g["runtime_device"]: g
+        for g in groups if g.get("scope") == "device_specification"
+        and g["source"].endswith(".ini")
+    }
+    for group in groups:
+        if group["name"] != "OpBasicInfo":
+            continue
+        platform = platforms.get(group.get("actual_device_id"))
+        if not platform:
+            continue
+        cores = next(
+            (m["value"]
+             for m in platform["metrics"] if m["name"] == "cube_core_cnt"),
+            None)
+        row = group["raw_row"]
+        if not cores or row.get("Op Type") != "cube":
+            continue
+        fields = {m["name"]: m["value"] for m in group["metrics"]}
+        if "Block Dim" in fields:
+            group["metrics"].append(
+                metric(
+                    "Cube coverage upper bound",
+                    100 * min(fields["Block Dim"], cores) / cores, "%",
+                    "min(requested blocks, installed Cube cores) / installed Cube cores"
+                ))
+        freq = fields.get("Rated Freq")
+        if platform["name"] == "Ascend910B4-1" and freq and freq > 0:
+            for dtype, operations, unit in [("FP16", 8192, "TFLOP/s"),
+                                            ("INT8", 16384, "TOP/s")]:
+                group["metrics"].append(
+                    metric(
+                        dtype + " dense Cube model",
+                        cores * freq * operations / 1e6, unit,
+                        f"MindStudio MFU: {cores} Cube cores × {freq} MHz × {operations} ops/core/cycle"
+                    ))

@@ -118,3 +118,12 @@ def test_counter_capture_rejects_failed_application(tmp_path):
     assert not Path(str(base) + ".vendor.json").exists()
     assert "failed" in result.stderr.lower(
     ) or "exited" in result.stderr.lower()
+
+
+@pytest.mark.parametrize("hits,misses,expected", [(0, 0, None), (0, 8, 0.0),
+                                                  (3, 5, 37.5)])
+def test_dispatch_hit_ratio(tmp_path, hits, misses, expected):
+    path = tmp_path / "l2.csv"
+    write_csv(path, TCC_HIT_sum=hits, TCC_MISS_sum=misses)
+    row, = import_rocprof_csv(path, ["TCC_HIT_sum", "TCC_MISS_sum"])
+    assert row["metrics"]["hcu.l2_hit_percent"] == expected

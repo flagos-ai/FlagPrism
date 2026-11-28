@@ -195,3 +195,145 @@ def collect(command,
                                captured_at=datetime.now(
                                    timezone.utc).isoformat())
     return artifact
+
+
+def _transfers(command, directory, env, device):
+    import sqlite3
+    from ._counter_replay import run_tool
+    from ._device_metrics import metric
+    run_tool([
+        "topsprof", "--enable-activities",
+        "operator,memcpy,memcpy_cdte,memcpy_sdte", "--export",
+        str(directory / "export"), *command
+    ], directory, env)
+    groups = []
+    # The device detail identifies the transfer. API-view rows have no engine bandwidth.
+    query = """SELECT b.id, b.detail_index, b.correlation_id, d.device_id, d.stream_id,
+                      e.name, m.name, b.src_size, b.dst_size, b.bandwidth, b.start_timestamp, b.end_timestamp
+               FROM memcpy_base_origin b JOIN memcpy_detail_origin d ON b.detail_index=d.id
+               JOIN enum_engine_type e ON d.engine_type=e.id JOIN enum_memory_mode m ON b.name=m.id
+               WHERE b.src_size IS NOT NULL AND b.bandwidth IS NOT NULL ORDER BY b.id"""
+    path = directory / "export/topsprof.vpd"
+    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro",
+                         uri=True) as conn:
+        windows = list(
+            conn.execute(
+                "SELECT session_id, start_timestamp, end_timestamp FROM target_info_session_time"
+            ))
+        for row, detail, corr, dev, stream, engine, direction, source, dest, bandwidth, start, end in conn.execute(
+                query):
+            sessions = [
+                session for session, lo, hi in windows
+                if lo <= start <= end <= hi
+            ]
+            groups.append(
+                dict(name=f"{direction} · {engine}",
+                     scope="explicit_copy",
+                     source="topsprof.vpd",
+                     capture_id=path.name,
+                     session_id=sessions[0] if len(sessions) == 1 else None,
+                     start_ns=start,
+                     end_ns=end,
+                     record_id=row,
+                     detail_index=detail,
+                     correlation=corr,
+                     device_id=dev,
+                     stream=stream,
+                     engine=engine,
+                     direction=direction,
+                     metrics=[
+                         metric("source bytes", source, "B"),
+                         metric("destination bytes", dest, "B"),
+                         metric("copy throughput", bandwidth, "GB/s")
+                     ]))
+    return {"counter_groups": groups}
+
+
+def coverage_passes():
+
+    def counters(command, directory, env, device):
+        return collect(
+            command,
+            directory,
+            env=env,
+            replay_mode="application",
+            metrics=
+            "SIP/BUSY,SIP/1D_EFFICIENCY,SIP/2D_EFFICIENCY,SIP/MSF_EFFICIENCY,"
+            "SIP/L1_ICACHE_MISS,SIP/L1_ICACHE_HW_PREFETCH,SIP/L1_ICACHE_SW_PREFETCH"
+        )
+
+    return {"tcu": counters, "transfers": _transfers}
+
+
+def observe_device(device):
+    import ctypes
+    from functools import partial
+    import torch
+    import torch_gcu  # noqa: F401 - registers torch.gcu
+    from . import _gpm
+    from ._device_metrics import observe, runtime_memory, triton_properties
+    ids = {
+        2: "SIP busy",
+        3: "SIP occupancy",
+        6: "special function active",
+        7: "matrix active",
+        9: "vector active",
+        10: "DRAM bandwidth utilization"
+    }
+
+    def properties(index):
+        from ._device_metrics import metric
+        rt = ctypes.CDLL("libtopsrt.so")
+        attrs = [(10002, "SIP count", "SIPs"), (10003, "SIC count", "SICs"),
+                 (10007, "local memory per SIP", "B"),
+                 (10008, "shared memory per SIC", "B"),
+                 (20003, "registers per block", "32-bit registers")]
+        metrics = []
+        for number, name, unit in attrs:
+            v = ctypes.c_int()
+            rc = rt.topsDeviceGetAttribute(ctypes.byref(v), number, index)
+            metrics.append(
+                metric(name, None if rc else v.value, unit,
+                       f"TOPS return {rc}" if rc else None))
+        return [
+            dict(name="TOPS device limits",
+                 source="topsDeviceGetAttribute",
+                 scope="device_specification",
+                 runtime_device=index,
+                 metrics=metrics)
+        ]
+
+    def ef_properties(index):
+        from ._device_metrics import driver_check, metric
+        driver = ctypes.CDLL("libefrt.so")
+        dev = ctypes.c_int()
+        driver_check(driver.efdrvInit(0), "efdrvInit")
+        driver_check(driver.efdrvDeviceGet(ctypes.byref(dev), index),
+                     "efdrvDeviceGet")
+        metrics = []
+        for number, key, unit in [(82, "registers per MP", "32-bit registers"),
+                                  (81, "shared memory per MP", "B")]:
+            value = ctypes.c_int()
+            rc = driver.efdrvDeviceGetAttribute(ctypes.byref(value), number,
+                                                dev)
+            metrics.append(
+                metric(key, None if rc else value.value, unit,
+                       f"EF driver return {rc}" if rc else None))
+        return [
+            dict(name="EF driver limits",
+                 source="efdrvDeviceGetAttribute",
+                 scope="device_specification",
+                 runtime_device=index,
+                 metrics=metrics)
+        ]
+
+    def window(index):
+        bus_id = ctypes.CDLL("libtopsrt.so").topsDeviceGetPCIBusId
+        return _gpm.window("efml", "libefml.so.1", bus_id, ids, 170, index)
+
+    return observe(torch.gcu,
+                   device, [
+                       partial(runtime_memory, torch.gcu), properties,
+                       ef_properties, triton_properties
+                   ],
+                   window=window)

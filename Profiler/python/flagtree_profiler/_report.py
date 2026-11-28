@@ -1346,7 +1346,7 @@ header{align-items:flex-start}
 <div id="cards" class="cards"></div>
 <section class="panel" id="evidencePanel" hidden><h2>Evidence in this capture</h2><p id="evidenceCounts"></p><p id="evidenceLinks"></p><p id="evidenceInventory" class="caption"></p><p id="evidenceAbsence" class="warn" hidden>No kernel activity records were observed. Runtime/copy events may still be present; this does not identify the cause or establish that no kernel executed.</p><p class="caption">Link counts describe captured kernel events, not workload completeness. Unassociated launch records and untimed activity remain available in the bundle.</p><div class="bottom-grid"><div><h3>Observed evidence</h3><p class="caption">Kernel source and compiler settings come from captured launches. Device properties below come from the collector.</p><details><summary>Collector device properties</summary><pre id="observedDevice"></pre></details><a href="../ai/kernels.json">Kernel groups and source references ↗</a></div><div><h3>Caller declarations · not verified</h3><p class="caption">Workload descriptions, source paths and validation outcomes supplied by the caller do not establish the executed implementation.</p><details><summary>Supplied context</summary><pre id="callerContext"></pre></details><a href="../ai/context.json">Full context and provenance ↗</a></div></div></section>
 <details class="quality" id="qualityBox"><summary id="qualitySummary">Capture quality & interpretation</summary><div id="quality"></div></details>
-<section class="panel" id="counters" hidden><h2>Hardware counter observations</h2><p class="caption">Tool-reported aggregates. Scope and sample counts are preserved; these values are not joined to timeline events.</p><div class="toolbar"><label>Kernel group <select id="counterGroup"></select></label><label>Metric <select id="counterMetric"></select></label></div><p class="caption" id="counterScope"></p><div class="scroll" id="counterSummary"></div><p id="counterDescription" class="caption"></p><div class="timeline-grid"><div id="counterBars" class="scroll" style="padding:14px"></div><div id="counterInstances" class="scroll"></div></div></section>
+<section class="panel" id="counters" hidden><h2>Metrics</h2><p class="caption">Select a group to see its collection scope, units and source.</p><div class="toolbar"><label>Metric group <select id="counterGroup"></select></label><label>Metric <select id="counterMetric"></select></label></div><p class="caption" id="counterScope"></p><div class="scroll" id="counterSummary"></div><p id="counterDescription" class="caption"></p><div class="timeline-grid"><div id="counterBars" class="scroll" style="padding:14px"></div><div id="counterInstances" class="scroll"></div></div></section>
 <section class="panel" id="kernelSummaries" hidden><h2>Kernel timing summaries</h2><p class="caption">Tool-reported aggregates; invocation counts may include replays. No per-launch timing or percentile distribution is inferred.</p><div class="scroll" id="kernelSummaryTable"></div></section>
 <section class="panel" id="activityPanel"><div class="panel-head"><h2>Activity timeline</h2><span class="caption">Select an event to inspect · double-click to focus</span></div>
 <p id="samplingNote"></p><p id="samplingScope"></p>
@@ -1459,7 +1459,7 @@ const overview = [
 ];
 const counterOnly = !r.events.length && r.counter_groups.length > 0;
 const cards = counterOnly ? [
-  ['Kernel groups', fmt(r.counter_groups.length), 'Configuration-level aggregates'],
+  ['Metric groups', fmt(r.counter_groups.length), 'Collected across the reported scopes'],
   ['Counter metrics', fmt(r.counter_groups.reduce((n, g) => n + g.metrics.length, 0)), 'Original units and reported values'],
   ['Instance observations', fmt(r.counter_groups.reduce((n, g) => n + g.metrics.reduce((s, m) => s + (m.instances || []).length, 0), 0)), 'Across metrics; passes may differ'],
   ['Replay policy', r.capture.replay_mode ?? r.capture.external_counters?.replay_mode ?? 'Unknown', 'No per-launch timing inferred']
@@ -1729,7 +1729,12 @@ if (r.counter_groups.length) {
     document.querySelector('a[href="timeline.json"]').hidden = true;
   }
   for (const [i, group] of r.counter_groups.entries()) {
-    const option = el('option', group.name);
+    const identity = [group.collection_pass, group.capture_id, group.actor,
+      group.dispatch == null ? null : 'dispatch ' + group.dispatch,
+      group.correlation == null ? null : 'correlation ' + group.correlation,
+      group.record_id == null ? null : 'record ' + group.record_id,
+      group.session_id == null ? null : 'session ' + group.session_id].filter(Boolean);
+    const option = el('option', [group.name, ...identity].join(' · '));
     option.value = i;
     $('counterGroup').append(option);
   }
