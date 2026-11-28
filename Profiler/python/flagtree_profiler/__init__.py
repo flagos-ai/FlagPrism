@@ -74,5 +74,11 @@ class _ProfilerComponent:
         from .ascend_launch import get_launch_receipt_abi
         return get_launch_receipt_abi()
 
+    @staticmethod
+    def get_cann_launch_receipt_source():
+        from .ascend_launch import get_launch_receipt_source
+
+        return get_launch_receipt_source()
+
 
 component = register_component("profiler", _ProfilerComponent())
