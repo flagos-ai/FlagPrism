@@ -3704,6 +3704,12 @@ appendFullDumpPlanEntry(llvm::SmallVectorImpl<FullDumpPlanEntry> &fullDumpPlan,
                         int32_t recordIndex,
                         const InstrumentationTarget &target,
                         const FullDumpSpec &spec, uint64_t nextPayloadOffset) {
+#ifdef FLAGPRISM_BACKEND_ASCEND
+  // Different AICores may write back a whole 64-byte cache line. Separate
+  // adjacent programs' payloads even when the ring header shifts their base.
+  if (nextPayloadOffset == 0)
+    nextPayloadOffset = 64;
+#endif
   uint64_t alignedOffset = alignTo(nextPayloadOffset, spec.elementBytes);
   uint64_t payloadLength =
       spec.elementCount * static_cast<uint64_t>(spec.elementBytes);
