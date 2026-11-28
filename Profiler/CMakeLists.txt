@@ -323,3 +323,25 @@ if(FLAGTREE_PROFILER_STANDALONE)
     INSTALL_RPATH "$ORIGIN/../../triton/_C"
   )
 endif()
+
+# Older CUPTI installations still build the normal NVIDIA profiler.
+if(FLAGTREE_PROFILER_CUDA_RUNTIME)
+  find_path(FLAGPRISM_SASS_INCLUDE cupti_sass_metrics.h HINTS
+    "$ENV{CUPTI_ROOT}/include" "${CUPTI_INCLUDE_DIR}" "$ENV{CUDA_HOME}/extras/CUPTI/include")
+  find_library(FLAGPRISM_SASS_CUPTI cupti HINTS
+    "${FLAGPRISM_SASS_INCLUDE}/../lib" "${FLAGPRISM_SASS_INCLUDE}/../lib64")
+  if(FLAGPRISM_SASS_INCLUDE AND FLAGPRISM_SASS_CUPTI)
+    add_library(flagprism_sass MODULE csrc/lib/Profiler/Cupti/SassReplay.cpp)
+    if(EXISTS "${FLAGPRISM_SASS_INCLUDE}/cupti_range_profiler.h")
+      target_sources(flagprism_sass PRIVATE csrc/lib/Profiler/Cupti/RangeReplay.cpp)
+      target_compile_definitions(flagprism_sass PRIVATE FLAGPRISM_CUPTI_RANGE_REPLAY)
+    endif()
+    target_include_directories(flagprism_sass PRIVATE "${FLAGPRISM_SASS_INCLUDE}" "${CUPTI_INCLUDE_DIR}" "${CUDA_INCLUDE_DIR}")
+    target_link_libraries(flagprism_sass PRIVATE Python3::Module pybind11::headers "${FLAGPRISM_SASS_CUPTI}")
+    set_target_properties(flagprism_sass PROPERTIES PREFIX "" OUTPUT_NAME "_sass")
+    if(FLAGPRISM_PYTHON_DIR)
+      set_target_properties(flagprism_sass PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_profiler_output_dir}")
+    endif()
+    add_dependencies(flagtree_profiler_native flagprism_sass)
+  endif()
+endif()

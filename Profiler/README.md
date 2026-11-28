@@ -85,18 +85,31 @@ reports identify their collection scope because replay data may come from a
 separate invocation.
 
 To include the available device properties, activity samples and hardware counters
-for your own workload, select the coverage preset. Use `cann`, `hcu`
+for your own workload, select the coverage preset. Use `nvidia`, `cann`, `hcu`
 or `enflame` as the backend and select the device used by your script.
 
 ```bash
-flagtree-profiler -b hcu --device 0 --counters --counter-metrics coverage --replay-mode independent -n run workload.py
+flagtree-profiler -b nvidia --device 0 --counters --counter-metrics coverage --replay-mode independent -n run workload.py
 ```
 
 This preset runs the script multiple times in fresh processes. Use it with
 workloads that can safely repeat their inputs and side effects. Open
 `run/report/index.html` to inspect the counters, or read `run/ai/counters.json`.
 Each group identifies its source, collection pass and scope. A device activity
-sample covers the card during the sampling window. The report retains the
+sample covers the card during the sampling window. CUPTI SASS counts accumulate
+over invocations of the same function in one replay. On NVIDIA, building with
+the CUPTI SASS headers and library enables SASS and launch occupancy queries.
+With the CUPTI Range Profiler headers, the independent `pmu` pass also reports
+per-launch warp occupancy, SM and DRAM throughput, DRAM read/write bytes,
+L1TEX sectors, ALU active cycles relative to elapsed peak, and L2 sector hit
+rate. The L2 percentage uses 100 × hits / (hits + misses) from the same range. A zero
+denominator yields a missing value. The report retains the vendor percentage
+and both sector counts for comparison. Kernel replay can sample the counters
+in multiple passes. `raw/pmu/ranges.json` records the pass count and range IDs.
+Names and launch correlations require a complete, ordered sequence of direct
+launches on one thread and stream. Other captures retain the native range IDs.
+Collection notes identify unsupported metrics and incomplete captures.
+Set `CUPTI_ROOT` when the toolkit lives outside the configured SDK path. The report retains the
 other passes if an optional SDK or counter is unavailable. See the collection
 notes and the corresponding `run/raw/<pass>/` receipt for details. On HCU and Ascend,
 add `-k instrumentation` for a Triton kernel's synchronized host window and

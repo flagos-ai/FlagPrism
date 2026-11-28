@@ -239,3 +239,39 @@ def test_nvidia_multi_metric_aliases_and_streams(tmp_path: pathlib.Path):
         and item["metrics"].get("memory_bytes", 0) > 0
     ]
     assert memory_associations
+
+
+@pytest.mark.parametrize("hits,misses,rate", [(0, 0, None), (0, 8, 0),
+                                              (3, 1, 75)])
+def test_range_replay_hit_rate_and_identity(hits, misses, rate):
+    from flagtree.profiler.nvidia_metrics import import_pmu
+    raw = dict(device=0,
+               ordered=True,
+               ranges_dropped=0,
+               range_capacity=16,
+               metric_names=[
+                   "lts__t_sectors_lookup_hit.sum",
+                   "lts__t_sectors_lookup_miss.sum",
+                   "lts__t_sector_hit_rate.pct"
+               ],
+               launches=[
+                   dict(name="copy", correlation=7),
+                   dict(name="copy", correlation=11)
+               ],
+               ranges=[("1", [hits, misses, 102]), ("0", [hits, misses, 102])])
+    groups = import_pmu(raw)["counter_groups"]
+    assert [g["correlation"] for g in groups] == [11, 7]
+    values = {m["name"]: m["value"] for m in groups[0]["metrics"]}
+    assert values["L2 sector hit rate"] == rate
+    assert values["vendor L2 sector hit rate"] == 102
+    for overrides in ({
+            "ordered": False
+    }, {
+            "ranges_dropped": 1
+    }, {
+            "ranges": [raw["ranges"][0]]
+    }):
+        groups = import_pmu({**raw, **overrides})["counter_groups"]
+        assert all(
+            "correlation" not in g and g["name"].startswith("CUPTI range")
+            for g in groups)

@@ -54,7 +54,25 @@ _HCU = CaptureBackend(
     ("runtime_base:vendor_metrics=launch_stats,resource_usage,theoretical_occupancy"
      ))
 
+
+def _nvidia_coverage_mode():
+    # A Range replay and concurrent kernel tracing may conflict in one CUPTI
+    # session. Older builds keep the original foreground NVPW collector.
+    try:
+        from . import _sass
+    except (ImportError, OSError):
+        has_ranges = False
+    else:
+        has_ranges = hasattr(_sass, "ranges")
+    metrics = "launch_stats" if has_ranges else "launch_stats,occupancy,throughput,bandwidth,instruction_count"
+    return "runtime_base:vendor_metrics=" + metrics
+
+
+_NVIDIA = CaptureBackend(coverage_module="nvidia_metrics",
+                         coverage_mode=_nvidia_coverage_mode)
 _BACKENDS.update(dict.fromkeys(("hcu", "hygon"), _HCU))
+_BACKENDS.update(dict.fromkeys(("nvidia", "cuda"), _NVIDIA))
+_BACKENDS["cupti"] = CaptureBackend(coverage_module="nvidia_metrics")
 
 
 def capture_backend(name):
