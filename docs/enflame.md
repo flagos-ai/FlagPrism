@@ -100,23 +100,19 @@ kernel activities 提供设备 start/end（ns）、device ID、stream ID 和 ker
 flush 会同步当前 GCU，丢失记录时报告错误。设备时间戳缺失或无效的活动
 保留在 `.vendor.json` 中，供检查发射几何和采集状态。
 
-输出使用公共 Hatchet、timeline、meta、vendor 格式。Hatchet 的 kernel 时间来自
-有效的 TOPSPTI 设备时间戳，host API 和拷贝活动保留各自的时间线记录。统一验收
-要求每个实际 Triton kernel 都有设备时间。此实现没有声明支持硬件性能计数器：
-必需但未支持的指标报错，可选指标记录 unsupported 原因。
+Hatchet 报告只使用有效的设备时间戳。时间线另列主机 API 和拷贝活动。
+要通过 TCU 采集可用的硬件计数器，使用 [Profiler 指南](../Profiler/README.md#collect-hardware-counters)中的 CLI 命令，并指定 `-b enflame`。
 
 ## Detail 时间线
 
-使用带 FlagPrism 编译和启动回调的 FlagTree 安装，在 eager 模式下执行：
+GCU300 的 Detail 需要带 FlagPrism 编译和启动回调的 FlagTree，以及可用的 GCU recorder。使用 eager 模式：
 
 ```bash
 flagtree-profiler --backend enflame --name profile-run --mode detail:level=2 workload.py
 flagtree-profiler timeline-view profile-run --views both -o timeline-views
 ```
 
-`detail:level=1` 输出源码关联的阶段，`detail:level=2` 输出更细的观测及可用字段。
-图中保留各 observer 的时钟范围和实际观测边界。运行时绑定缺失或当前流处于 graph
-capture 时，启动 Detail 会报错。
+在 `timeline-views/index.html` 选择捕获并查看源码与设备事件。Detail 需要在 graph capture 之外启动。
 
 ## 验收
 

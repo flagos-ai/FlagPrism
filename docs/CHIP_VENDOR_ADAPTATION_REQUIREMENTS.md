@@ -398,25 +398,21 @@ public:
 
 ## 6. Detail 时间线
 
-Detail 通过 [DetailBackend](../Profiler/python/flagtree_profiler/timeline_backends.py) 选择采集实现。注册项声明目标别名、采集实现、容量和已有的启动方式。共享 `hip` 目标的后端还需要用实际 driver 区分。普通 Profiler 和 Debugger 分别沿用前面的入口。
+先在 [DetailBackend](../Profiler/python/flagtree_profiler/timeline_backends.py) 注册后端名称、采集器和缓冲容量。AMD 和海光共用 `hip` 目标名，需通过 driver 区分。兼容芯片可复用已有采集器。
 
-接入者需要提供以下三个阶段。兼容型号先复用已有实现并运行第 7 节验收。
-
-| 阶段 | 后端需要提供的证据 |
+| 接入步骤 | 要提供什么 |
 | --- | --- |
-| 编译枚举 | 从实际编译输入取得稳定的观测点、源码和操作语义，交给已有观测策略生成计划 |
-| 插桩 | 按计划生成目标代码，保留计划、二进制、记录布局和 ABI 的关联 |
-| 解码 | 将实际回读的记录转换为带来源、执行单元、时钟域和完整性状态的标准事件。等待区间需要对应的两个端点 |
+| 选择观测点 | 从编译产物中识别操作，保留观测点与源码位置的对应关系。 |
+| 插桩 | 按计划写入记录。编译产物和解码器须使用同一套记录格式。 |
+| 回读与解码 | 为每条事件标明观测点、执行单元、时钟域和记录是否完整。等待区间须有起止两条记录。 |
 
-[海光](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)复用 LLVM 编译、会话和解码流程，选用 HIP transport，并为宿主提供优化后阶段和 scratch 启动校验。
-
-调整一条矩阵或同步指令的识别时，在 [native_ops.h](../Profiler/Dialect/tools/llvm-timeline/native_ops.h) 中修改对应规则。目标 ABI、执行坐标与时钟位于 [target.h](../Profiler/Dialect/tools/llvm-timeline/target.h)，SDK 的 LLVM 文本兼容处理位于 [ir_compat.h](../Profiler/Dialect/tools/llvm-timeline/ir_compat.h)。SDK 不同时，只替换实际不同的设备分配、初始化、完成和读回操作。
-
-复用 Debugger 隐藏参数时，在注册项设置 `debugger_launch=DebuggerLaunch(default_capacity=512)`（以燧原为例）。公共启动代码管理 invocation 和缓冲归属。
+以[海光采集器](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)为例，它复用 LLVM 插桩和解码流程，通过 HIP 分配和读回缓冲。
+添加原生指令规则见 [native_ops.h](../Profiler/Dialect/tools/llvm-timeline/native_ops.h)，执行坐标和时钟见 [target.h](../Profiler/Dialect/tools/llvm-timeline/target.h)，厂商 LLVM 文本兼容处理见 [ir_compat.h](../Profiler/Dialect/tools/llvm-timeline/ir_compat.h)。
+使用 Debugger 隐藏指针传递缓冲时，在注册项指定 `DebuggerLaunch`；燧原是现有示例。
 
 ## 7. 验证
 
-Detail 使用 [根测试入口](TESTING.md#专项回归)检查同进程 L1→L2→L1、读回和源码锚点，并检查会话结束后的普通运行。用 HTML 和两份 Perfetto 核实同一观测范围内的事件和角色阶段。
+通过[统一测试入口](TESTING.md#专项回归)验证 Detail 切换、事件读回、源码定位和会话结束后的普通运行。
 
 适配后，在目标芯片上进入 FlagPrism 仓库根目录，运行统一算子验收：
 

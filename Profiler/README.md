@@ -1,172 +1,93 @@
 # FlagTree Profiler - A Profiler for Triton
 
-## Introduction
+FlagTree Profiler records GPU kernel activity for Python workloads. Use Detail
+to see where a Triton kernel spends time and which source lines produced the
+recorded operations.
 
-FlagTree Profiler is a lightweight profiler for Triton, designed to be used for code written in Python and to invoke underlying GPU kernels. FlagTree Profiler provides insightful information about the program context, metadata, and hardware performance metrics of the GPU kernels invoked.
+## Capture and read a kernel timeline
 
-## Source-linked timeline
-
-Use Detail level 1 for source-linked phases or level 2 for finer observations
-and available operation fields. Run a Triton workload with the CLI or use the
-same mode in Python.
+Start with **level 1** to see source-linked phases. Use **level 2** to inspect
+individual observation sites and any additional fields the backend records.
+From a FlagTree installation with the backend's recorder, run:
 
 ```bash
-flagtree-profiler --name profile-run --mode detail:level=2 workload.py
+flagtree-profiler --name profile-run --mode detail:level=1 workload.py
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
 ```
+
+Choose fresh capture and export paths. To capture only part of the workload,
+start and finish the session in Python:
 
 ```python
 from flagtree import profiler
 
-session = profiler.start("profile-run", mode=profiler.mode.Detail(level=2))
+session = profiler.start("kernel-run", mode=profiler.mode.Detail(level=2))
 try:
     run_kernel()
 finally:
     profiler.finalize(session)
 ```
 
-Detail writes a new capture directory. Use a fresh path for each capture.
-Detail relies on the backend's compiler and runtime integration, and
-supported observation scopes and fields vary by backend.
-On NVIDIA, both levels capture the full thread block for each selected CTA
-using the block dimensions from the compiled kernel.
-NVIDIA and MetaX Detail require a FlagTree host that calls
-`transform_optimized_llvm` after optimization and validates the launch before
-allocating profiling scratch. For NVIDIA, check that the host advertises
-`optimized_llvm_transform_version = 1` and
-`profile_admission_version = 2`. MetaX requires transform ABI v1 and the
-matching launcher callback. For Enflame, see the
-[GCU compiler and runtime requirements](../docs/enflame.md).
+Open `timeline-views/index.html` to choose a capture and navigate between
+source lines and events. Each capture scope also has two files for Perfetto:
 
-On Ascend, the late observer and structure indexer use upstream LLVM 15 in
-separate processes. Install both alongside the isolated Profiler package, with
-`opt-15` on `PATH`. Set `PROFILER_PACKAGE_DIR` to the installed
-`flagtree/profiler` directory and use the LLVM 15 CMake package directory for
-`LLVM_DIR`.
+| File | What to look for |
+| --- | --- |
+| `execution.pftrace` | Follow the recorded operations on each observed execution unit. |
+| `pipeline.pftrace` | Follow the same observations by role, such as producer, consumer or wait. |
 
-```bash
-cmake -S Profiler/llvm -B build/ascend-observer -DLLVM_DIR=/path/to/llvm-15/lib/cmake/llvm
-cmake --build build/ascend-observer -j
-cmake --install build/ascend-observer --prefix "$PROFILER_PACKAGE_DIR"
-```
+A wait interval has timestamps at both ends. A gap is time between
+observations. Compare timestamps across execution units only when the export
+identifies a shared clock. On NVIDIA, each selected thread block is captured
+at its compiled size. For standalone HTML, omit `--views both`.
 
-Pass the capture directory to the viewer.
+### Collect hardware counters
+
+On NVIDIA, Ascend, HCU and Enflame, the CLI can collect device properties,
+activity samples and available hardware counters. Select the backend
+(`nvidia`, `cann`, `hcu` or `enflame`) and the device your script uses:
 
 ```bash
-flagtree-profiler timeline-view profile-run --views both -o timeline-views
+flagtree-profiler -b nvidia --device 0 --counters --counter-metrics coverage \
+  --replay-mode independent -n run workload.py
 ```
 
-Open the linked HTML to navigate between captured source lines and recorded
-events. Open `execution.pftrace` or `pipeline.pftrace` in Perfetto to inspect
-individual observations or producer and consumer phases. The manifest names
-the clock and capture scope for each pair of views. With observer-local clock
-evidence, the viewer displays each observer separately. Unobserved regions
-remain gaps. A measured wait has recorded entry and exit timestamps.
+The `coverage` preset reruns the script in fresh processes. Use a repeatable
+workload. Open `run/report/index.html` or read `run/ai/counters.json` for each
+metric's source, scope and collection status. Device samples cover the whole
+card. On NVIDIA, SASS counts aggregate invocations of a function, while CUPTI
+PMU counters describe individual profiled ranges. L2 hit rate uses hits and
+misses from the same range and is unavailable when their sum is zero.
+`run/raw/pmu/ranges.json` lists replay passes and range IDs. Launch names
+require an ordered sequence of direct launches on one thread and stream.
 
-Omit `--views both` for a standalone HTML file.
-
-The CLI selects the current runtime device by default. Use `--device` to
-select an explicit device for supported backends, and use the same device in
-the workload. The Detail CLI supervises compilation and export. Adjust the
-default deadlines of 120 s for compilation and 60 s for export with
-`--compile-timeout` and `--export-timeout`.
-
-For existing capture scripts, `--detail auto` selects source-linked
-observations and `--detail timeline` selects the internal timeline.
-`--timeline-max-sites` bounds the number of optional logical sites used by
-timeline mode. An advanced caller can supply a typed JSON
-`--observation-request` or attach workload context with `--metadata`.
-Discover the accepted arguments with `flagtree-profiler --help`.
-
-External hardware counters are opt-in via `--counters` and can be selected
-with a comma-separated `--counter-metrics` list. Enflame uses TCU with
-`--replay-mode none` by default and accepts explicit application replay.
-Ascend uses msprof with explicit `--replay-mode independent`. Counter
-reports identify their collection scope because replay data may come from a
-separate invocation.
-
-To include the available device properties, activity samples and hardware counters
-for your own workload, select the coverage preset. Use `nvidia`, `cann`, `hcu`
-or `enflame` as the backend and select the device used by your script.
-
-```bash
-flagtree-profiler -b nvidia --device 0 --counters --counter-metrics coverage --replay-mode independent -n run workload.py
-```
-
-This preset runs the script multiple times in fresh processes. Use it with
-workloads that can safely repeat their inputs and side effects. Open
-`run/report/index.html` to inspect the counters, or read `run/ai/counters.json`.
-Each group identifies its source, collection pass and scope. A device activity
-sample covers the card during the sampling window. CUPTI SASS counts accumulate
-over invocations of the same function in one replay. On NVIDIA, building with
-the CUPTI SASS headers and library enables SASS and launch occupancy queries.
-With the CUPTI Range Profiler headers, the independent `pmu` pass also reports
-per-launch warp occupancy, SM and DRAM throughput, DRAM read/write bytes,
-L1TEX sectors, ALU active cycles relative to elapsed peak, and L2 sector hit
-rate. The L2 percentage uses 100 × hits / (hits + misses) from the same range. A zero
-denominator yields a missing value. The report retains the vendor percentage
-and both sector counts for comparison. Kernel replay can sample the counters
-in multiple passes. `raw/pmu/ranges.json` records the pass count and range IDs.
-Names and launch correlations require a complete, ordered sequence of direct
-launches on one thread and stream. Other captures retain the native range IDs.
-Collection notes identify unsupported metrics and incomplete captures.
-Set `CUPTI_ROOT` when the toolkit lives outside the configured SDK path. The report retains the
-other passes if an optional SDK or counter is unavailable. See the collection
-notes and the corresponding `run/raw/<pass>/` receipt for details. On HCU and Ascend,
-add `-k instrumentation` for a Triton kernel's synchronized host window and
-IR memory-byte estimate. The source-level FLOP count in the device pass is
-available for supported ATen operations (`add`, `mm`, and `addmm`).
+The available metrics depend on the SDK and counter permissions. For NVIDIA,
+build with the CUPTI SASS and Range Profiler headers and library. Set
+`CUPTI_ROOT` for a nonstandard SDK location. On HCU and Ascend, add
+`-k instrumentation` for a synchronized host interval and an IR estimate of
+memory bytes. See `flagtree-profiler --help` for device, timeout and counter options.
 
 ## Installation
 
-FlagTree Profiler is maintained in the `FlagPrism` submodule and bundled into the
-main FlagTree wheel. Initialize the submodule and build FlagTree once:
+Build from the FlagTree checkout with the SDK for your GPU. To build a
+specific FlagPrism checkout alongside FlagTree, set `FLAGPRISM_SOURCE_DIR`
+to its absolute path. For example, on NVIDIA:
 
 ```bash
-git submodule update --init --recursive
-FLAGTREE_BACKEND=ascend TRITON_BUILD_FLAGPRISM=ON MAX_JOBS=16 \
-python -m pip install . --no-build-isolation
+FLAGTREE_BACKEND=nvidia FLAGPRISM_BACKEND=nvidia TRITON_BUILD_FLAGPRISM=ON \
+  python -m pip install . --no-build-isolation
 ```
 
-The main CMake graph builds `libtriton`, `flagtree.profiler._native`, and the
-Profiler compiler plugin with one LLVM/MLIR configuration. The resulting wheel
-installs `Profiler/python/flagtree_profiler` as `flagtree.profiler`.
-`TRITON_BUILD_FLAGPRISM=OFF` produces a
-core-only wheel; Debugger and Profiler cannot be enabled independently. On
-Ascend, the default CANN `hook="triton"` IR path reuses the bundled Debugger
-runtime, so the two tools are built as one suite.
+This installs `flagtree.profiler` and `flagtree.debugger` in the FlagTree
+wheel. For Moore Threads, set both backend variables to `mthreads`. With
+a FlagTree build configured for AMD or Tianshu, select `FLAGPRISM_BACKEND=amd`
+or `FLAGPRISM_BACKEND=tianshu`, respectively. The AMD build requires ROCm
+and includes ROCtracer and the Detail recorder.
 
-To build a Tianshu-only variant, select the vendor backend explicitly. This
-excludes the Ascend/CANN profiler sources and uses the Tianshu/CoreX runtime
-path:
-
-```bash
-FLAGPRISM_BACKEND=tianshu TRITON_BUILD_FLAGPRISM=ON \
-python -m pip install . --no-build-isolation
-```
-
-For Moore Threads, select `mthreads` in both FlagTree and FlagPrism:
-
-```bash
-FLAGTREE_BACKEND=mthreads FLAGPRISM_BACKEND=mthreads \
-TRITON_BUILD_FLAGPRISM=ON python -m pip install . --no-build-isolation
-```
-
-For NVIDIA, select the NVIDIA-only build. It compiles the CUDA/CUPTI path
-without requiring ROCm headers or libraries:
-
-```bash
-FLAGTREE_BACKEND=nvidia FLAGPRISM_BACKEND=nvidia \
-TRITON_BUILD_FLAGPRISM=ON python -m pip install . --no-build-isolation
-```
-
-For an AMD-only FlagPrism build, use a FlagTree build with the AMD codegen
-backend and a ROCm installation. This builds the ROCtracer runtime and the
-AMD Detail recorder.
-
-```bash
-FLAGPRISM_BACKEND=amd TRITON_BUILD_FLAGPRISM=ON \
-python -m pip install . --no-build-isolation
-```
+For NVIDIA and MetaX Detail, the FlagTree compiler must expose the optimized
+LLVM hook and the launcher must validate the profiling buffer before
+allocation. For other backend-specific setup, see the
+[Enflame guide](../docs/enflame.md) or the [Ascend guide](docs/ascend.md).
 
 ## Usage
 

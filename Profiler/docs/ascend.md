@@ -14,6 +14,16 @@ FLAGTREE_BACKEND=ascend TRITON_BUILD_FLAGPRISM=ON MAX_JOBS=16 \
 python -m pip install . --no-build-isolation
 ```
 
+Detail 还需要 LLVM 15 的 `opt-15` 和两个独立运行的 LLVM 工具。
+将 `opt-15` 加入 `PATH`，在 FlagPrism 源码根目录执行以下命令。
+把 `PROFILER_PACKAGE_DIR` 设为当前环境安装的 `flagtree/profiler` 目录：
+
+```bash
+cmake -S Profiler/llvm -B build/ascend-observer -DLLVM_DIR=/path/to/llvm-15/lib/cmake/llvm
+cmake --build build/ascend-observer -j
+cmake --install build/ascend-observer --prefix "$PROFILER_PACKAGE_DIR"
+```
+
 公开 Python API 为 `flagtree.profiler`，源码位于 `Profiler/`，native 模块为
 `flagtree.profiler._native`。CLI 使用 `flagtree-profiler` 和
 `flagtree-profiler-viewer`，运行时环境变量统一使用 `FLAGTREE_PROFILER_*`。

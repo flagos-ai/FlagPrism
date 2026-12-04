@@ -456,16 +456,13 @@ Device instruction timeline is not enabled. See [MetaX setup and validation](../
 | Tianshu/CoreX runtime collection | 复用协议和 hidden pointer；通过 CUDA-compatible driver API 动态加载 CoreX transfer，实现 summary/memory/full dump；device-cycle timeline 暂未启用 |
 
 When the Debugger is active, a hidden control pointer is appended only to
-Ascend/CANN, Tianshu/CoreX, MUSA/mthreads, MetaX/MACA, or NVIDIA CUDA kernels whose metadata
-explicitly sets `debug_launch_hidden_arg=True`. Unsupported backends never
-change their kernel launch ABI because of the global Debugger state.
+supported kernels whose metadata
+explicitly sets `debug_launch_hidden_arg=True`. On Enflame this requires the GCU launcher hook in FlagTree.
 
 ## Current Limitations
 
 - summary 插桩主要依赖通用 TTIR arithmetic/reduce/store。
-- On Ascend and Enflame, Level 2 derives statistics on the host for values
-  already captured in full on the device. Level 1 computes statistics on the
-  device.
+- 昇腾和燧原的 L1 摘要在设备上计算。L2 已采集完整张量时，在主机上用回传值计算摘要。
 - memory address 采集使用 Debugger 专用
   `flagtree_debug.capture_memory_address` operation，需要后端提供 lowering。
 - The CANN9, Tianshu/CoreX 4.4 LLVM 22, MUSA/mthreads 4.3.5, and NVIDIA CUDA paths

@@ -168,8 +168,8 @@ unsupported.
 
 ## Joint source build
 
-Use the two repositories on `metax-202610-dev`. Keep the FlagPrism checkout
-separate and use the source override supported by FlagTree:
+Use a FlagTree checkout with the MACA backend. Point the build at your
+FlagPrism checkout:
 
 ```bash
 cd FlagTree
@@ -187,10 +187,9 @@ and `lib/libmcpti.so` are required. Use the MetaX LLVM and backend plugin
 versions selected in FlagTree's `python/setup_tools/utils/metax.py`.
 A generic upstream LLVM package is not a replacement for the vendor toolchain.
 
-The only FlagTree source changes are the Python/CMake component allowlists and
-the MetaX launcher wrapper. Original replaced statements remain commented;
-new blocks use `FlagPrism：` and `FlagPrism end` markers. Triton compiler passes
-and the MetaX code generation pipeline are unchanged.
+Detail requires the MACA compiler to pass optimized LLVM with source
+locations to the recorder, and the launcher to validate the profiling buffer
+before allocation.
 
 The current upstream MetaX graph can schedule MCTLE header consumers too early
 on a first build. Generate its headers before compiling the full graph. For a

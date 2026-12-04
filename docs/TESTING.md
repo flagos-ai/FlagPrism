@@ -87,34 +87,26 @@ L2 默认超时 600 秒，其余阶段及普通执行补跑为 180 秒；`--time
 
 `passed_api_ids` / `passed_operator_families` 包含按政策放行的 WARNING；实际采集成功请查看 PASS 数量。
 
-在昇腾验收原生设备时间时，显式使用已有的 CANN 活动路径：
+昇腾的默认 Triton hook 采集 IR。要验证设备侧 kernel 耗时，在安装 CANN 的 Python 环境中启用活动采集（示例使用设备 0）：
 
 ```bash
 FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1 \
-  python3 test.py --stages profiler --devices "$device" \
+  python3 test.py --stages profiler --devices 0 \
   --torch-extension torch_npu --profiler-backend cann \
   --ops add,addmm,sum,softmax --min-ops 4
 ```
 
-普通 `hook="triton"` 会话默认采集 IR 观测。上面的测试要求匹配实际 Triton launch
-的设备 kernel 时间。使用隔离 SDK 的 Python 启动器时，用同一启动器运行 `test.py`。
-
 ## 专项回归
 
-`--stages detail` 在同一进程中依次运行 Detail 1→2→1。每次重新生成固定输入，
-验证实际 Triton launch 和 CPU 参考结果，核对每次读回及其实际编译计划所采用的 Detail 等级，
-检查退出后同进程内普通运行，并从各自的捕获生成 HTML
-与两份 Perfetto 文件。验收已生成的 `.pftrace` 时，可用 Perfetto UI 或 Trace Processor
-打开，检查视图和来源对应关系。
+新设备先运行 `--stages detail`。它在同一进程中按 1→2→1 切换，检查每次的编译等级、事件读回、算子输出与 CPU 参考的一致性，并验证结束会话后仍能普通执行。
 
-用已有 Detail bundle 检查源码时间线的双视图导出：
+已有捕获可单独验证导出，将 `BUNDLE` 换为捕获目录：
 
 ```bash
 python3 test.py --timeline-bundle BUNDLE --out test-results/timeline
 ```
 
-这个入口生成 HTML 与两份 Perfetto 文件，检查导出回执的文件哈希、事件 ID、时间边界和源码锚点一致性。
-其结果对应已有捕获的离线功能检查。新设备验收仍需在候选安装环境中生成实际捕获，并用 Perfetto 或 Trace Processor 打开导出文件。
+测试生成 HTML 和两份 Perfetto 时间线，核对文件哈希、事件 ID、时间边界和源码位置。用 Perfetto UI 或 Trace Processor 可进一步检查导出文件。
 
 `Debugger/test/` 和 `Profiler/test/` 保留编译器、协议与厂商边界测试，包括混合宽度 payload、
 L1/L2 混合级别和 TOPSPTI 暂停/恢复及会话拒绝后的重试。这些测试不依赖 FlagGems。
