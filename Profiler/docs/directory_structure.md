@@ -1,10 +1,9 @@
 # FlagTree Profiler 目录结构
 
-Profiler 的公开实现集中在 `third_party/FlagPrism/Profiler/`，不再使用独立的
-`proton/` 或 `flagtree_profiler/` 源码分区。
+以下路径相对于 FlagPrism 源码根目录。构建时可用 `FLAGPRISM_SOURCE_DIR` 指定该目录。
 
 ```text
-third_party/FlagPrism/Profiler/
+Profiler/
   CMakeLists.txt
   README.md
   python/flagtree_profiler/       # 安装为 flagtree.profiler
@@ -15,6 +14,8 @@ third_party/FlagPrism/Profiler/
     lib/Driver/Ascend/
   common/                          # trace 解码与公共数据结构
   Dialect/                         # 内部 FlagTree Profiler/ProtonGPU MLIR dialect
+  Dialect/tools/llvm-timeline/     # 共用 LLVM recorder 和目标指令规则
+  llvm/                            # 昇腾 LLVM 15 观测及结构分析工具
   cmake/ProtonDialectObjects.cmake # 内部 dialect object 列表
   examples/
   scripts/
@@ -52,11 +53,11 @@ native 文件名以及运行时环境变量均使用 Profiler 名称。
 
 通用 `Session` 和数据模型位于 `csrc/include`、`csrc/lib`。CANN 通过
 `Profiler/Vendor/Adapter` 接口接入，Ascend runtime shim 位于
-`Driver/Ascend`。新增后端应实现相同 adapter 契约，不应在父仓增加新的公开 API。
+`Driver/Ascend`。Detail 的采集器在 [DetailBackend 注册表](../python/flagtree_profiler/timeline_backends.py) 中选择；普通厂商活动采集和 Detail 各有接入步骤，见[芯片适配指南](../../docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)。
 
 ## 构建边界
 
 `Profiler/CMakeLists.txt` 生成 `_native`，并由
 `cmake/FlagPrism.cmake` 接入 FlagTree 的统一 CMake graph。父仓只负责包含 FlagPrism
 构建策略、映射 Python package 和提供稳定的 compiler/runtime hook；Profiler 源码、
-测试、示例和文档均留在 submodule。
+测试、示例和文档均由 FlagPrism 仓库维护。

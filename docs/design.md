@@ -11,11 +11,11 @@ values and memory accesses and presents them alongside the source statements
 that produced them. Together, they provide a consistent way to investigate
 performance and correctness across different accelerator backends.
 
-To make profiling and debugging portable across architectures, FlagPrism inserts
-observation code into Triton IR before device-specific compilation. FlagTree's
-backends compile that code alongside the original computation. Backend adapters
-handle memory allocation, data transfer, synchronization, and access to clocks
-or hardware metrics.
+The Debugger instruments Triton IR to capture values. Profiler Detail also
+uses later compiler stages where target-specific operations and waits are
+visible. FlagTree compiles the recording code alongside the original kernel.
+Backend adapters handle memory allocation, data transfer, synchronization,
+and access to clocks or hardware metrics.
 
 The overall flow has two connected parts. Compilation produces an instrumented
 kernel and metadata: descriptions of the source, operations, and observation
@@ -81,12 +81,16 @@ placing observations around selected operations, the Profiler can expose more
 detail than a single duration for the entire kernel. Descriptions of memory
 operations can also be combined with runtime records to estimate accessed bytes.
 
-The collection path is chosen to match the information needed. Ascend and
-Tianshu profiling reuse the Debugger's IR collection machinery with profiling
-settings. The Profiler also has a scope-based instrumentation path, represented
-internally by the Proton and ProtonGPU IR dialects, for supported GPU backends.
-Both approaches turn selected regions of compiler IR into executable recording
-code, although their implementation and available measurements differ.
+For example, a source load can lower to a copy request followed later by a
+wait. The Detail recorder selects sites in the lowered code and keeps their
+source locations in the compilation plan. When the kernel runs, each record
+identifies its site and carries a device timestamp. The decoder uses the
+plan for that kernel to link the record back to the source.
+
+The execution view groups observations by execution unit. The pipeline view
+groups observations from the same capture by role, including producer,
+consumer and wait. A wait interval requires timestamps at both ends. Local
+clocks limit which intervals can be compared across execution units.
 
 ### Connecting Source, IR, and Execution
 

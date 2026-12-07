@@ -1,4 +1,6 @@
-# FlagTree Profiler CANN Adapter Acceptance Status
+# Historical CANN adapter acceptance results
+
+These results record the original adapter bring-up, including tests on CANN 8.5. The environment, commands and open issues below refer to that run. See the [Ascend guide](ascend.md) for current usage and the [test guide](testing.md) for current checks.
 
 ## Purpose
 

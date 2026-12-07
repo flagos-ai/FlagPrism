@@ -1,17 +1,12 @@
-# FlagTree Profiler
+# 昇腾 CANN Profiler
 
-FlagTree Profiler 是 FlagTree 的 Triton profiling 工具。它提供 session、scope、
-Triton hook 和数据导出能力，并增加 IR instrumentation 路径，用来在不依赖特定
-厂商 profiler 的情况下采集 kernel 内部 timeline。昇腾 CANN 的 legacy
-`aclprof/msprof` 路径仍然保留，可通过环境变量显式打开。
+FlagTree 为昇腾指定的分支是 `triton_v3.5.x`。按[昇腾安装手册](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-ascend)选择与 CANN SDK 匹配的环境和分支。使用 Detail 的宿主还须提供昇腾编译回调和启动记录接口。
 
-Profiler 与 Debugger 由 `FlagPrism` submodule 维护，并随 FlagTree 主 wheel
-共同构建和发布：
+在支持 FlagPrism 联合构建的 FlagTree 源码根目录执行。以下示例假设旁边是要使用的 FlagPrism 源码：
 
 ```bash
-git submodule update --init --recursive
-FLAGTREE_BACKEND=ascend TRITON_BUILD_FLAGPRISM=ON MAX_JOBS=16 \
-python -m pip install . --no-build-isolation
+FLAGPRISM_SOURCE_DIR="$(realpath ../FlagPrism)" FLAGTREE_BACKEND=ascend \
+  TRITON_BUILD_FLAGPRISM=ON MAX_JOBS=16 python -m pip install . --no-build-isolation
 ```
 
 Detail 还需要 LLVM 15 的 `opt-15` 和两个独立运行的 LLVM 工具。
@@ -229,7 +224,7 @@ python3 third_party/FlagPrism/Profiler/scripts/cann_vendor_raw_report.py \
 - `name="/tmp/my_triton_profile/profile"`：输出文件前缀。最终会生成 `profile.hatchet`、`profile.meta.json`、`profile.timeline.json`、`profile.vendor.json`。
 - `context="shadow"`：使用 FlagTree Profiler scope/shadow context 组织调用树。配合 Triton hook 和手动 scope 时，输出更适合按算子或代码区域聚合。
 - `data="tree"`：使用树形数据格式输出 profile 结果。
-- `backend="cann"`：选择昇腾 CANN vendor backend。目前 FlagTree Profiler 只接入了这个后端。
+- `backend="cann"`：选择昇腾 CANN 采集后端。
 - `hook="triton"`：打开 Triton kernel launch hook。用户的 Triton kernel 启动时会自动进入/退出 FlagTree Profiler scope，不需要手动包每个 kernel。
 - `hook="instrumentation"`：在 `hook="triton"` 的基础上启用 Triton IR 自动插桩，并把内部 IR op timeline/metrics 合并进原有 `profile.timeline.json` 和 `profile.hatchet`。用户不需要手动写 `flagtree.language.debug_collect_start/end`。
 - `mode=...`：后端配置字符串，多个配置项用 `:` 连接。
@@ -252,16 +247,15 @@ python3 third_party/FlagPrism/Profiler/scripts/cann_vendor_raw_report.py \
 - `aclprof_auto_export=false`：关闭 `finalize()` 内部自动 `msprof --export=on`。适合调试 CANN 原始 profiler 目录或外部导出流程。
 - `mstx_enabled=false`：关闭 MSTX range 标注。
 
-## 已接入后端
+## 选择昇腾采集方式
 
-目前只接入了 **昇腾 CANN**：
+| 需要观察的内容 | 入口 | 输出 |
+| --- | --- | --- |
+| Triton 操作和逻辑访存量 | `backend="cann", hook="triton"` | 默认 IR 插桩报告包含操作数、估算字节数和可用的设备 cycle。 |
+| 原生 kernel 活动与耗时 | 在上述入口前设置 `FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1` | CANN 活动记录及可关联的设备时间。 |
+| 源码对应的执行阶段与细粒度观测点 | CLI 指定 `-b cann --mode detail:level=1` 或 `detail:level=2` | 在 HTML 或 Perfetto 中按观测时钟域检查设备事件。见[时间线指南](../README.md#capture-and-read-a-kernel-timeline)。 |
 
-- `backend="cann"`
-- 默认 `hook="triton"` 使用 IR instrumentation，采集 Triton kernel 内部 `flagtree.ir.*` cycle、op count、估算 memory bytes/bytes-per-cycle，并输出到 `hatchet`、`timeline.json`、`vendor.json`。
-- 旧 CANN legacy 路径通过 `FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1` 启用。该路径支持基础 runtime profiling 和 CANN vendor metrics 导入，包括 AICore、MSTX range、bandwidth 相关指标。
-- legacy 路径的 `finalize()` 内部会自动调用 CANN 的 `msprof --export=on` 把 profiler 原始目录导出成 CSV，然后导入到 FlagTree Profiler artifact。用户不需要手动用 `msprof python ...` 包住程序。
-- Triton kernel 始终通过 `hook="triton"` 自动进入 FlagTree Profiler scope。
-- IR 自动插桩当前已在 CANN/Ascend 路径打通 kernel 内部 TIMELINE record 导出；自动 profiler 模式默认只采内部 timeline，避免额外 value summary 插桩影响复杂 kernel lowering。
+需要用 msprof 回放工作负载采集硬件指标时，见[硬件计数器用法](../README.md#collect-hardware-counters)。
 
 ## 示例
 
@@ -315,7 +309,7 @@ Profiler 自身代码集中在 `third_party/FlagPrism/Profiler/`：
 
 - `csrc/include/Profiler/Vendor/Adapter.h`：vendor backend 的核心接口，定义 `VendorAdapter`、`VendorMetricsImporter` 和 backend registry。
 - `csrc/include/Profiler/Vendor/Mode.h`、`csrc/lib/Profiler/Vendor/Mode.cpp`：解析 `mode="runtime_base:vendor_metrics=..."`，输出 `VendorProfileOptions`。
-- `csrc/lib/Profiler/Vendor/Adapter.cpp`：根据 `backend` 名称选择具体 backend。目前注册了 `cann`。
+- `csrc/lib/Profiler/Vendor/Adapter.cpp`：根据 `backend` 名称选择适配器，昇腾使用 `cann`。
 - `csrc/include/Profiler/Vendor/CannAdapter.h`、`csrc/lib/Profiler/Vendor/CannAdapter.cpp`：CANN backend 的能力声明、默认参数、metric plan 和 importer 创建。
 - `csrc/include/Profiler/Vendor/CannProfiler.h`、`csrc/lib/Profiler/Vendor/CannProfiler.cpp`：CANN runtime profiling、MSTX range、aclprof/msprof 导出、CSV 导入、CANN metric 与 FlagTree Profiler scope 关联。
 - `csrc/include/Driver/Ascend/AscendApi.h`、`csrc/lib/Driver/Ascend/AscendApi.cpp`：Ascend runtime/device discovery shim。
@@ -347,81 +341,10 @@ IR 插桩实现位于同一 FlagPrism 工具套件的 Debugger 组件；FlagTree
 - `third_party/ascend/backend/compiler.py`：在 TTAdapter 序列化前调用 Debugger 编译 hook。
 - `third_party/ascend/backend/driver.py`：根据 kernel metadata 进入 Debugger launch context，并在用户参数末尾追加 hidden arg。
 
-## 新增后端
-
-新增芯片后端有两条路径。默认建议先接 IR profiler，因为它能复用 FlagTree Profiler API 和 artifact，不要求目标后端提供 `msprof` 这类厂商工具。
-
-### IR profiler 最小适配面
-
-1. **设备 timestamp/cycle**：在 instrumentation lowering 中提供目标后端可用的设备侧时间戳或 cycle 读取方式。
-2. **trace buffer 写入**：支持 debugger record op 写入设备侧 ring buffer。
-3. **hidden arg / launch 接入**：在对应 backend 的 compiler/JIT launch 路径中传入 debug control buffer，并在 kernel 结束后导出 runtime records。
-4. **artifact 合成复用**：只要导出的 runtime records 符合 FlagPrism debugger decode 结构，`third_party/FlagPrism/Profiler/python/flagtree_profiler/profile.py` 中的 artifact 合成逻辑可以直接复用，生成 `flagtree.ir.*` 指标和四个输出文件。
-
-### 厂商 profiler 增强适配面
-
-如果目标芯片也有厂商 profiler，希望补充硬件 counter、runtime queue、真实带宽等指标，再实现三组接口：
-
-1. **`VendorAdapter`**，定义后端叫什么、支持哪些 metric、怎么把用户请求转成执行计划。
-
-   需要实现的接口在 `csrc/include/Profiler/Vendor/Adapter.h`：
-
-   ```cpp
-   std::string getName() const;
-   DeviceType getDeviceType() const;
-   std::vector<std::string> getSupportedVendorMetrics() const;
-   VendorProfilePlan makePlan(const VendorProfileOptions &options) const;
-   Profiler *getRuntimeProfiler() const;
-   std::unique_ptr<VendorMetricsImporter> createImporter() const;
-   ```
-
-   参考实现：`CannAdapter`。
-
-2. **`Profiler`**，接入 FlagTree Profiler 的 start/finalize 生命周期，负责启动和停止厂商 runtime profiler。
-
-   需要实现的接口在 `third_party/FlagPrism/Profiler/csrc/include/Profiler/Profiler.h`：
-
-   ```cpp
-   void doStart() override;
-   void doStop() override;
-   void doSetMode(const std::vector<std::string> &modeAndOptions) override;
-   ```
-
-   如果后端需要把 Triton launch scope 映射到厂商 range，还需要实现类似 CANN 的 `ThreadLocalOpInterface::startOp()` / `stopOp()` 逻辑。参考实现：`CannProfiler`。
-
-3. **`VendorMetricsImporter`**，把厂商 profiler 的导出文件或内存结果转换成 FlagTree Profiler 统一 artifact。
-
-   需要实现的接口在 `csrc/include/Profiler/Vendor/Adapter.h`：
-
-   ```cpp
-   std::string getName() const;
-   VendorProfileArtifact import(const SessionProfileMetadata &metadata,
-                                const VendorProfilePlan &plan) const;
-   ```
-
-   import 的结果应填充 `VendorProfileArtifact`，核心是 `associations`：每条 association 把一个厂商 metric row 关联到一个 `RuntimeTraceEventKey` 或标记为 unmatched。后续 `Session.cpp` 会把这些数据写入 `profile.vendor.json`，并 overlay 到 `hatchet` / `timeline`。
-
-实际落地时，建议按下面的顺序做：
-
-1. 在 `csrc/include/Profiler/Vendor/` 增加 `<Vendor>Adapter.h` 和 `<Vendor>Profiler.h`。
-2. 在 `csrc/lib/Profiler/Vendor/` 增加 `<Vendor>Adapter.cpp` 和 `<Vendor>Profiler.cpp`。
-3. 在 `Adapter.cpp` 的 backend factory 中注册新的 `backend` 名称。
-4. 在 `Mode` 解析中定义该后端需要的 `mode` 参数和默认值。
-5. 在 `<Vendor>Profiler` 中实现 `doStart()`、`doStop()`、`doSetMode()`，并输出统一的 vendor association 数据。
-6. 如果后端需要设备发现或 runtime shim，在 `csrc/include/Driver/<Vendor>/` 和 `csrc/lib/Driver/<Vendor>/` 下补充。
-7. 增加对应的 `scripts/` 验证脚本和 `test/` 自动化测试。
-8. 在 `docs/` 中补充后端使用方式、依赖、采集指标和验收标准。
-
-新增后端应尽量保持用户接口一致：
-
-```python
-profiler.start(..., backend="<vendor>", hook="triton", mode="...")
-profiler.finalize(sid)
-```
-
 ## 相关文档
 
+- [跨后端适配指南](../../docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)
 - [目录结构](directory_structure.md)
 - [测试指南](testing.md)
-- [CANN minimal adapter patch](vendor_adapter_minimal_patch.md)
-- [CANN acceptance status](cann_acceptance_status.md)
+- [早期 CANN 适配设计](vendor_adapter_minimal_patch.md)
+- [历史 CANN 验收记录](cann_acceptance_status.md)

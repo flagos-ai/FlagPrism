@@ -33,8 +33,9 @@ launches retain their original arguments. The HIP runtime selects the launch
 device and synchronizes the launch stream before decoding L1 summaries or
 L2 value/address records. Missing HIP support fails explicitly.
 
-Kernel-internal instruction timelines are not enabled: stable clock-to-nanosecond
-conversion and cross-CU clock alignment have not been established.
+For timing inside the kernel, use Profiler Detail. The HCU recorder uses
+local device-counter ticks. Their frequency and cross-CU alignment are
+uncalibrated, so compare intervals within the reported clock domain.
 
 ## Profiler
 
@@ -80,6 +81,10 @@ Other memory activity forms retain their name and interval without an invented
 byte count. Invalid kernel timestamps and callback/decoder errors fail explicitly;
 a dropped-record query has not been validated for this DTK integration.
 
+For source-linked phases, run `flagtree-profiler -b hcu -n hcu-detail --mode detail:level=1 workload.py`.
+Use level 2 to inspect selected native sites. See the
+[Profiler guide](../Profiler/README.md#capture-and-read-a-kernel-timeline) to open either view.
+
 ## Hardware counters
 
 ```bash
@@ -102,6 +107,17 @@ in a separate explicit application run:
 flagtree-profiler -b hcu --rocprof --rocprof-counters FetchSize -n reads workload.py
 flagtree-profiler -b hcu --rocprof --rocprof-counters WriteSize -n writes workload.py
 ```
+
+For the L2 hit rate of each dispatch, request both counters in the same run:
+
+```bash
+flagtree-profiler -b hcu --rocprof --rocprof-counters TCC_HIT_sum,TCC_MISS_sum -n l2 workload.py
+```
+
+`hcu.l2_hit_percent` is `100 × hits / (hits + misses)`. When both counters
+are present but their sum is zero, the percentage is null. The CLI
+[coverage preset](../Profiler/README.md#collect-hardware-counters) collects
+this pair in its L2 pass and uses separate runs for other counter groups.
 
 Other installed metric identifiers can be requested, subject to SDK/device
 availability and group limits. Reports retain vendor names and units. VALU

@@ -8,91 +8,48 @@ English | [简体中文](README_CN.md)
        width="100%" />
 </p>
 
-FlagPrism is a multi-backend debugging and performance-analysis toolkit for
-Triton programs, designed to provide a consistent observability workflow across
-NVIDIA GPUs and diverse AI accelerators. Built for the
-[FlagTree](https://github.com/flagos-ai/FlagTree) ecosystem, it observes Triton
-kernels at both compile time and runtime, connects source-level context with
-Triton IR operations and device events, and turns the collected data into
-reports that help developers understand correctness, memory behavior, and
-performance across heterogeneous accelerator backends.
+FlagPrism helps you debug and profile Triton kernels across GPUs. It builds with [FlagTree](https://github.com/flagos-ai/FlagTree) and provides two tools:
 
-FlagPrism contains two user-facing components:
+- The [Debugger](Debugger/README.md) links intermediate tensor values and memory addresses to source statements so you can investigate numerical or memory errors.
+- The [Profiler](Profiler/README.md) records kernel activity. Detail links Triton source lines to recorded operations and lets you explore the same capture by execution unit or by pipeline role, such as producer or consumer.
 
-- **[Debugger](Debugger/README.md)** captures values, numerical summaries,
-  memory-address summaries, complete tensor data, and statement/operation
-  metadata from selected regions inside `@triton.jit` kernels. See the
-  Debugger README for configuration, collection levels, report formats,
-  examples, and current limitations.
-- **[Profiler](Profiler/README.md)** records execution context, timelines,
-  operation counts, estimated bytes, hardware metrics, and vendor-profiler
-  data. It aggregates these records into tree, timeline, Hatchet, metadata,
-  and vendor-specific outputs. See the Profiler README for APIs, modes,
-  command-line tools, visualization, and backend-specific usage.
+## Explore a kernel timeline
 
-## Backend Support
-
-The table below tracks the FlagPrism enablement roadmap. It describes Debugger
-and Profiler integration, not the availability of the corresponding FlagTree
-compiler backend. We are rapidly expanding FlagPrism to support more devices
-and accelerator backends.
-
-<!-- FlagPrism：MetaX debugger and native MCPTI integration. -->
-
-| NVIDIA | Huawei Ascend | T-Head | Hygon | Moore Threads | MetaX | ILUVATAR | Enflame |
-|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
-| In progress<br>Target: Sep 2026 | ✅ | — | [✅](docs/hcu.md) | Merging | [✅](docs/metax.md) | ✅ | In progress<br>Target: Sep 2026 |
-
-<!-- FlagPrism end -->
-
-## Relationship with FlagTree
-
-[FlagTree](https://github.com/flagos-ai/FlagTree) is a unified, multi-backend
-compiler that enables Triton programs to run across diverse AI accelerators.
-FlagPrism complements FlagTree with observability tools that help developers
-debug kernel correctness, analyze runtime behavior, identify performance
-bottlenecks, and optimize Triton workloads. FlagPrism is integrated and
-maintained as the `third_party/FlagPrism` submodule of FlagTree.
-
-## Architecture Design
-
-### Overview
-
-FlagPrism is designed around a unified observability experience across
-heterogeneous accelerators. It separates what developers want to observe from
-how each backend collects that information, allowing Debugger and Profiler to
-offer consistent concepts and workflows across devices. The design emphasizes
-low intrusion into user programs, reuse between debugging and profiling,
-predictable results, and incremental support for new accelerator backends.
-
-### Debugger
-
-The Debugger instruments selected regions inside Triton kernels and combines
-static source and IR metadata with runtime value and memory information. It
-helps developers inspect numerical results, memory access, and kernel data flow
-through statement-level reports, operation-level reports, and tensor artifacts.
-See the [Debugger README](Debugger/README.md) for details.
-
-### Profiler
-
-The Profiler combines program context, kernel events, instrumentation data, and
-vendor performance metrics to analyze how Triton workloads execute on a device.
-It correlates and aggregates the collected information into call trees,
-timelines, and portable performance reports. See the
-[Profiler README](Profiler/README.md) for details.
-
-## Developing with FlagTree
-
-FlagPrism is developed and built together with FlagTree. Download FlagTree,
-initialize the FlagPrism submodule, and build the complete project from the
-FlagTree repository root:
+With FlagTree and the recorder for your GPU installed, replace `workload.py` with a script that launches a Triton kernel. Choose fresh directories for the capture and export.
 
 ```bash
-git clone https://github.com/flagos-ai/FlagTree.git
-cd FlagTree
-git submodule update --init --recursive third_party/FlagPrism
-python3 -m pip install . --no-build-isolation
+flagtree-profiler -n profile-run --mode detail:level=1 workload.py
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
 ```
+
+Open `timeline-views/index.html` to select a capture and inspect the device events for a source line. Use `detail:level=2` to inspect individual observation sites.
+
+## Backend support
+
+These collection paths require a compatible compiler and SDK. Profiler Detail levels select timeline granularity. Debugger L1 captures summaries and L2 captures full values for supported tensors.
+
+| GPU | Ordinary profiler data source | Profiler Detail | Debugger |
+| --- | --- | --- | --- |
+| NVIDIA | CUPTI | 1 / 2 | L1 / L2 |
+| [Ascend](Profiler/docs/ascend.md) | Triton IR / CANN | 1 / 2 | L1 / L2 (subject to CANN lowering) |
+| [Hygon](docs/hcu.md) | DTK ROCtracer | 1 / 2 | L1 / L2 |
+| [Moore Threads](Profiler/docs/mthreads.md) | MUPTI | 1 / 2 | L1 / L2 |
+| [MetaX](docs/metax.md) | MCPTI | 1 / 2 | L1 / L2 |
+| [Iluvatar](Profiler/docs/tianshu.md) | Triton IR / CoreX | 1 / 2 | L1 / L2 |
+| [Enflame GCU300](docs/enflame.md) | TOPSPTI | 1 / 2 | L1 / L2 |
+| AMD MI300X | ROCtracer | 1 / 2 | Compile preflight only |
+
+## Build with FlagTree
+
+Build from a FlagTree checkout that supports your target. For example, with adjacent FlagTree and FlagPrism checkouts and the NVIDIA SDK installed, run this from the FlagTree root to include both tools in the wheel:
+
+```bash
+unset FLAGTREE_BACKEND
+FLAGPRISM_SOURCE_DIR="$(realpath ../FlagPrism)" FLAGPRISM_BACKEND=nvidia \
+  TRITON_BUILD_FLAGPRISM=ON python3 -m pip install . --no-build-isolation
+```
+
+See the backend guides above and the [installation guide](Profiler/README.md#installation) for other SDK and compiler requirements. The [architecture guide](docs/design.md) explains how FlagPrism connects compiled code to runtime records.
 
 ## Repository Layout
 
@@ -117,5 +74,3 @@ python3 test.py
 ```
 
 Debugger and Profiler share 121 self-contained Triton operators, inputs and CPU correctness references; FlagGems is not required. The default minimum is 100 operator families (aliases and in-place/out variants merged). See [testing](docs/TESTING.md).
-
-See [Enflame backend setup and validation](docs/enflame.md) for the joint build, capture paths, and current limitations.

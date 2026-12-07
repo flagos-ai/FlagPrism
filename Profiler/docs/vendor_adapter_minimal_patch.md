@@ -1,4 +1,6 @@
-# FlagTree Profiler Vendor Adapter Minimal Patch
+# Original CANN vendor adapter design
+
+This document preserves the first CANN adapter design and its rollout checklist. The proposed steps and interface sketches describe that implementation stage. See the [Ascend guide](ascend.md) for current usage and the [test guide](testing.md) for current checks.
 
 ## Goal
 
