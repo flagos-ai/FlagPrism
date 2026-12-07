@@ -52,7 +52,7 @@ flagtree-profiler timeline-view profile-run --views both -o timeline-views
 
 ## 从源码构建
 
-需要把本地 FlagPrism 源码打进 FlagTree wheel 时使用此方式。NVIDIA 和 AMD 的通用构建需要设置 `TRITON_BUILD_FLAGPRISM=ON` 才会包含这两个工具。以 NVIDIA 为例，安装 SDK、将两个仓库并排检出后，在 FlagTree 根目录执行：
+在多数已支持的后端上，FlagTree 构建时默认包含 FlagPrism。如果安装的版本没有附带这些工具，或需要使用本地 FlagPrism 源码，可以按以下方式构建。NVIDIA 和 AMD 的通用构建需要显式设置 `TRITON_BUILD_FLAGPRISM=ON`。以 NVIDIA 为例，安装 SDK、将两个仓库并排检出后，在 FlagTree 根目录执行：
 
 ```bash
 unset FLAGTREE_BACKEND

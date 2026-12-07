@@ -52,7 +52,7 @@ These collection paths require a compatible compiler and SDK. Profiler Detail le
 
 ## Build from source
 
-Use this path to package a local FlagPrism checkout. On NVIDIA and AMD, the generic FlagTree build requires `TRITON_BUILD_FLAGPRISM=ON` to include the tools. For NVIDIA, with the SDK installed and the two repositories side by side, run from the FlagTree root:
+FlagTree builds for most supported backends include FlagPrism by default. If your installation lacks the tools, or you want to use a local FlagPrism checkout, you can build from source. Generic NVIDIA and AMD builds require `TRITON_BUILD_FLAGPRISM=ON`. For NVIDIA, with the SDK installed and the two repositories side by side, run from the FlagTree root:
 
 ```bash
 unset FLAGTREE_BACKEND
