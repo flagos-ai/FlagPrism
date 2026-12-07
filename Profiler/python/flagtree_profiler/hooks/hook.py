@@ -2,11 +2,33 @@ from triton.compiler import LazyDict
 from abc import abstractmethod
 from typing import Dict, Any, Optional
 from collections import defaultdict
+from math import prod
 import sys
 import triton.knobs as knobs
 from flagtree import _flagprism
 
 RecordingHook = getattr(_flagprism, "RecordingHook", object)
+
+
+class RecordingAllocator(RecordingHook):
+    """Validate the compiled scratch layout and allocate from the same recording session."""
+
+    def allocate_for_launch(self, metadata, function, grid, stream):
+        mode = getattr(metadata, "instrumentation_mode", None)
+        if not mode or getattr(self, "recording_mode", None) != mode:
+            raise RuntimeError(
+                "This kernel requires an active FlagPrism allocator for its compiled recording mode"
+            )
+        size = metadata.profile_scratch_size
+        alignment = metadata.profile_scratch_align
+        num_ctas = getattr(metadata, "num_ctas", 1)
+        self.validate_launch(function=function,
+                             grid=grid,
+                             scratch_size=size,
+                             alignment=alignment,
+                             num_ctas=num_ctas,
+                             stream=stream)
+        return self(prod(grid) * num_ctas * size, alignment, stream)
 
 
 class Hook:

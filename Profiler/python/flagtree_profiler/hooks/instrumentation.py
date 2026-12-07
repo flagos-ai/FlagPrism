@@ -25,7 +25,7 @@ from triton.runtime.jit import JITFunction
 from triton.runtime import _allocation
 from triton.backends import backends
 
-from .hook import Hook, HookManager, RecordingHook
+from .hook import Hook, HookManager, RecordingAllocator, RecordingHook
 from .timeline import TimelineInstrumentationMixin
 from ..flags import run_with_instrumentation, set_instrumentation_on, set_instrumentation_off
 from .. import mode
@@ -41,7 +41,7 @@ AUTOMATIC_INVENTORY_VERSION = 2
 AUTOMATIC_SELECTION_POLICY_VERSION = 2
 
 
-class CudaAllocator(RecordingHook):
+class CudaAllocator(RecordingAllocator):
 
     def __init__(self, instrumentation_hook):
         self.instrumentation_hook = instrumentation_hook
