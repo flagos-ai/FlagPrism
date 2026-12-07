@@ -13,9 +13,20 @@ FlagPrism helps you debug and profile Triton kernels across GPUs. It builds with
 - The [Debugger](Debugger/README.md) links intermediate tensor values and memory addresses to source statements so you can investigate numerical or memory errors.
 - The [Profiler](Profiler/README.md) records kernel activity. Detail links Triton source lines to recorded operations and lets you explore the same capture by execution unit or by pipeline role, such as producer or consumer.
 
+## Check your installation
+
+FlagTree wheels built with FlagPrism include both tools. In the environment where you installed FlagTree, check that the profiler and timeline viewer are available:
+
+```bash
+flagtree-profiler --help
+flagtree-profiler timeline-view --help
+```
+
+The second command should list `both` among the choices for `--views`. If either command is missing, install a FlagTree wheel for your GPU that includes this version of FlagPrism, or [build from source](#build-from-source).
+
 ## Explore a kernel timeline
 
-With FlagTree and the recorder for your GPU installed, replace `workload.py` with a script that launches a Triton kernel. Choose fresh directories for the capture and export.
+With the recorder for your GPU installed, replace `workload.py` with a script that launches a Triton kernel. Choose fresh directories for the capture and export.
 
 ```bash
 flagtree-profiler -n profile-run --mode detail:level=1 workload.py
@@ -39,9 +50,9 @@ These collection paths require a compatible compiler and SDK. Profiler Detail le
 | [Enflame GCU300](docs/enflame.md) | TOPSPTI | 1 / 2 | L1 / L2 |
 | AMD MI300X | ROCtracer | 1 / 2 | Compile preflight only |
 
-## Build with FlagTree
+## Build from source
 
-Build from a FlagTree checkout that supports your target. For example, with adjacent FlagTree and FlagPrism checkouts and the NVIDIA SDK installed, run this from the FlagTree root to include both tools in the wheel:
+Use this path to package a local FlagPrism checkout. On NVIDIA and AMD, the generic FlagTree build requires `TRITON_BUILD_FLAGPRISM=ON` to include the tools. For NVIDIA, with the SDK installed and the two repositories side by side, run from the FlagTree root:
 
 ```bash
 unset FLAGTREE_BACKEND
@@ -59,6 +70,7 @@ FlagPrism/
 ├── Profiler/                 # Profiler dialect, runtime, adapters, and Python API
 ├── cmake/FlagPrism.cmake     # Unified CMake integration policy
 ├── python/flagprism_build.py # FlagTree wheel and package integration
+├── test.py                   # Runs the shared Debugger and Profiler operator tests
 └── docs/                     # Architecture and backend adaptation documents
 ```
 
