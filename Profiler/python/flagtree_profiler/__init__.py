@@ -18,7 +18,7 @@ from .profile import (
     profile,
     DEFAULT_PROFILE_NAME,
 )
-from . import context, specs, mode
+from . import context, flags, specs, mode
 from .observations import ObservationRequest
 
 __all__ = (
@@ -47,6 +47,8 @@ class _ProfilerComponent:
     api_version = (2, 0)
     version = __version__
     required_capabilities = frozenset({"compiler.dialects.v1"})
+
+    apply_compile_options = staticmethod(flags.apply_compile_options)
 
     @staticmethod
     def load_dialects(context) -> None:

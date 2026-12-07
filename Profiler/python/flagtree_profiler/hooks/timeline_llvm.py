@@ -68,7 +68,7 @@ class LLVMTimelineHook(LateTimelineHook):
 
     def activate(self):
         from triton.runtime.jit import JITFunction
-        from ..flags import set_instrumentation_on
+        from ..flags import run_with_instrumentation, set_instrumentation_on
 
         if InstrumentationHook.active_count:
             raise RuntimeError('Another instrumentation backend is active')
@@ -85,7 +85,8 @@ class LLVMTimelineHook(LateTimelineHook):
             self.timeline_pool._check_thread()
             kwargs['instrumentation_mode'] = mode
             try:
-                return previous_run(jit, *args, **kwargs)
+                return run_with_instrumentation(previous_run, jit, args,
+                                                kwargs)
             except BaseException as error:
                 self._timeline_abort(error)
                 raise

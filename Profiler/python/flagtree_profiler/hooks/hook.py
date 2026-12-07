@@ -4,6 +4,9 @@ from typing import Dict, Any, Optional
 from collections import defaultdict
 import sys
 import triton.knobs as knobs
+from flagtree import _flagprism
+
+RecordingHook = getattr(_flagprism, "RecordingHook", object)
 
 
 class Hook:

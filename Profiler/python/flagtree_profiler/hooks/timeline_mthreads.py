@@ -77,7 +77,7 @@ class MthreadsTimelineHook(LLVMTimelineHook):
         from triton.backends.mthreads.compiler import MUSABackend
         from triton.backends.mthreads.driver import MusaLauncher
 
-        if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 1:
+        if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 2:
             raise RuntimeError(
                 "MUSA Detail needs the FlagPrism profile scratch launcher")
         self._install_llvm_stage(
@@ -105,10 +105,9 @@ class MthreadsTimelineHook(LLVMTimelineHook):
                                            num_ctas=metadata.num_ctas,
                                            stream=stream)
             pointer = self.allocator(math.prod(grid) * size, alignment, stream)
-            try:
-                launcher._set_profile_scratch(pointer or 0)
-                return previous_launch(launcher, *launch_args, **kwargs)
-            finally:
-                launcher._set_profile_scratch(0)
+            return previous_launch(launcher,
+                                   *launch_args,
+                                   _flagprism_profile_scratch=pointer or 0,
+                                   **kwargs)
 
         _replace(stack, MusaLauncher, '__call__', launch)

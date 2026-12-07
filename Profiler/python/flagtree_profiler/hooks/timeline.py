@@ -17,6 +17,8 @@ from pathlib import Path
 import tempfile
 import time
 
+from .hook import RecordingHook
+
 
 def _persist(path, payload, *, replace=False):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -44,7 +46,7 @@ def _persist(path, payload, *, replace=False):
             os.unlink(temporary)
 
 
-class TimelineAllocator:
+class TimelineAllocator(RecordingHook):
 
     def __init__(self, hook):
         self.hook = hook

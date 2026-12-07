@@ -22,12 +22,12 @@ except ImportError:
 from triton._C.libtriton import passes as triton_passes
 from triton.compiler import LazyDict
 from triton.runtime.jit import JITFunction
-from triton.runtime._allocation import set_profile_allocator, NullAllocator
+from triton.runtime import _allocation
 from triton.backends import backends
 
-from .hook import Hook, HookManager
+from .hook import Hook, HookManager, RecordingHook
 from .timeline import TimelineInstrumentationMixin
-from ..flags import set_instrumentation_on, set_instrumentation_off
+from ..flags import run_with_instrumentation, set_instrumentation_on, set_instrumentation_off
 from .. import mode
 from ..native import compiler_binding, runtime_binding
 
@@ -41,7 +41,7 @@ AUTOMATIC_INVENTORY_VERSION = 2
 AUTOMATIC_SELECTION_POLICY_VERSION = 2
 
 
-class CudaAllocator:
+class CudaAllocator(RecordingHook):
 
     def __init__(self, instrumentation_hook):
         self.instrumentation_hook = instrumentation_hook
@@ -132,7 +132,7 @@ class CudaAllocator:
         return buffer
 
 
-class Instrumentation:
+class Instrumentation(RecordingHook):
 
     def __init__(self, ir_map: Dict[str, Any]):
         self.manager = ir_map
@@ -374,20 +374,11 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                     'Timeline hook is not yet implemented on this backend')
             self._timeline_cache_key = self._timeline_fingerprint()
 
-        InstrumentationHook.active_count += 1
-        self._activated = True
-
-        set_instrumentation_on()
-
         device = triton.runtime.driver.active.get_current_device()
         max_shared_mem = triton.runtime.driver.active.utils.get_device_properties(
             device)["max_shared_mem"]
         backend_name = _get_backend_name()
         self.capture_observations = backend_name == "nvidia" and not self.timeline
-        if self.capture_observations:
-            profiler_native.set_raw_capture_enabled(True)
-            profiler_native.set_observation_programs(self.selected_programs
-                                                     or [])
 
         def to_llvmir_passes(pm):
             if self.selected_programs is not None:
@@ -435,7 +426,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             else:
                 triton_proton.add_automatic_proton_scopes(pm, self.max_sites)
 
-        backends[backend_name].compiler.instrumentation = Instrumentation({
+        self._compiler = backends[backend_name].compiler
+        self._previous_instrumentation = self._compiler.instrumentation
+        self._installed_instrumentation = Instrumentation({
             "ttgpuir_complete":
             automatic_scopes,
             "ttgpuir_to_llvmir":
@@ -444,8 +437,18 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             lambda pm: to_llvm_passes(pm),
         })
 
-        # Set up the profiling allocator
-        set_profile_allocator(self.allocator)
+        self._previous_allocator = _allocation._profile_allocator.get()
+        if self.capture_observations:
+            profiler_native.set_observation_programs(self.selected_programs
+                                                     or [])
+            try:
+                profiler_native.set_raw_capture_enabled(True)
+            except BaseException:
+                profiler_native.set_observation_programs([])
+                raise
+
+        self._compiler.instrumentation = self._installed_instrumentation
+        _allocation.set_profile_allocator(self.allocator)
 
         original_run = JITFunction.run
 
@@ -497,7 +500,8 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                     kwargs[
                         "instrumentation_mode"] += ':selected_programs=' + ','.join(
                             map(str, instrumentation_hook.selected_programs))
-                return original_run(jit_function, *args, **kwargs)
+                return run_with_instrumentation(original_run, jit_function,
+                                                args, kwargs)
             except BaseException as error:
                 if instrumentation_hook.timeline:
                     instrumentation_hook._timeline_abort(error)
@@ -511,6 +515,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         self._run_activation = run_activation
         run_activation['enabled'] = True
         JITFunction.run = instrumented_run
+        set_instrumentation_on()
+        InstrumentationHook.active_count += 1
+        self._activated = True
 
     def deactivate(self):
         if self._run_activation is not None:
@@ -521,10 +528,8 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         self._activated = False
         InstrumentationHook.active_count -= 1
 
-        backend_name = _get_backend_name()
-
-        # No instrumentation passes are registered anymore
-        backends[backend_name].compiler.instrumentation = {}
+        if self._compiler.instrumentation is self._installed_instrumentation:
+            self._compiler.instrumentation = self._previous_instrumentation
 
         # No runtime instrumentation hook is active anymore
         set_instrumentation_off()
@@ -534,7 +539,8 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             JITFunction.run = self._previous_run
 
         # Reset profile allocator
-        set_profile_allocator(NullAllocator())
+        if _allocation._profile_allocator.get() is self.allocator:
+            _allocation.set_profile_allocator(self._previous_allocator)
 
         # Reset host memory for external processing
         if InstrumentationHook.enable_host_buffer or self.capture_observations:

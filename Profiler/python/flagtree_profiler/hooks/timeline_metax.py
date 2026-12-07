@@ -1,5 +1,5 @@
 """MetaX instruments optimized LLVM and uses host scratch admission."""
-from types import SimpleNamespace
+from .instrumentation import Instrumentation
 
 from .timeline_llvm import LLVMTimelineHook, _replace
 from ..timeline_metax import MetaxTimelineTransport
@@ -22,9 +22,8 @@ class MetaxTimelineHook(LLVMTimelineHook):
             raise RuntimeError(
                 'MetaX Detail requires FlagTree optimized LLVM transform ABI v1'
             )
-        _replace(
-            stack, MACABackend, 'instrumentation',
-            SimpleNamespace(transform_optimized_llvm=self._late_transform))
+        _replace(stack, MACABackend, 'instrumentation',
+                 Instrumentation({"optimized_llvm": self._late_transform}))
 
     def _canonicalize(self, raw, *, owner, metadata):
         from ..timeline_events_metax import canonicalize_metax_capture
