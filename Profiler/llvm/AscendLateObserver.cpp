@@ -1,9 +1,9 @@
 // An actual upstream LLVM15 pass applied by the compiler driver adapter.
 // Capture post-actor lowering evidence before forwarding IR to the SDK.
 #include "AscendNativeTimeline.h"
+#include "AscendObservationPlan.h"
 #include "AscendSourceCensus.h"
 #include "AscendTimeline.h"
-#include "AscendObservationPlan.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
@@ -530,18 +530,23 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
       runtimeActorBinding["segment_words"] = int64_t(8 + capacity * 8);
       runtimeActorBinding["max_program_slots"] = 2;
       runtimeActorBinding["selection"] = "runtime_first_last";
-      runtimeActorBinding["value_use"] = "same_source_tuple_for_selection_and_pair_identity";
+      runtimeActorBinding["value_use"] =
+          "same_source_tuple_for_selection_and_pair_identity";
       runtimeActorBinding["runtime_participation"] = json::Object{
-          {"version", 1}, {"header_word", 7}, {"count_shift", 8},
-          {"basis", actorKind == "AIV" ? "llvm.hivm.GET.SUBBLOCKDIM" : "constant_one_cube_actor"}};
-      runtimeActorBinding["source_program_binding"] = json::Object{
-          {"basis", "actual_selected_source_site_marker_operands"},
-          {"linear_expression", "x + grid_x * (y + grid_y * z)"},
-          {"anchors", std::move(anchorManifest)}};
+          {"version", 1},
+          {"header_word", 7},
+          {"count_shift", 8},
+          {"basis", actorKind == "AIV" ? "llvm.hivm.GET.SUBBLOCKDIM"
+                                       : "constant_one_cube_actor"}};
+      runtimeActorBinding["source_program_binding"] =
+          json::Object{{"basis", "actual_selected_source_site_marker_operands"},
+                       {"linear_expression", "x + grid_x * (y + grid_y * z)"},
+                       {"anchors", std::move(anchorManifest)}};
       runtimeActorBinding["observation_plan"] = "shared_observation_plan";
-      return flagprism_ascend::emitObservationPlan(function, commonPlan,
-          originalInstructions, function.getArg(argumentIndex), actor, program,
-          actorCount, capacity, sites, operationPlan);
+      return flagprism_ascend::emitObservationPlan(
+          function, commonPlan, originalInstructions,
+          function.getArg(argumentIndex), actor, program, actorCount, capacity,
+          sites, operationPlan);
     }
     // Reuse the existing SDK-whitelisted six-coordinate carrier, not its
     // counter storage ABI. Capture only non-empty lowered basic-block
@@ -559,21 +564,32 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
     const bool overview = levelText == "1";
     json::Object sourceOps;
     if (overview) {
-      auto parsed = json::parse(environment("FLAGPRISM_ASCEND_PHASE_SOURCE_OPS"));
+      auto parsed =
+          json::parse(environment("FLAGPRISM_ASCEND_PHASE_SOURCE_OPS"));
       if (!parsed || !parsed->getAsObject())
-        report_fatal_error("Ascend overview requires compiler source operations");
+        report_fatal_error(
+            "Ascend overview requires compiler source operations");
       sourceOps = std::move(*parsed->getAsObject());
     }
     auto phaseClass = [&](uint64_t source) -> std::string {
       const auto op = sourceOps.getString(std::to_string(source));
-      if (!op) report_fatal_error("Ascend overview fragment lacks compiler source operation");
-      if (op->contains("store")) return "writeback";
-      if (op->contains("load")) return "memory_read";
-      if (op->contains("atomic")) return "atomic_memory";
-      if (op->contains("copy")) return "memory_copy";
-      if (op->contains("dot")) return "matrix_compute";
-      if (op->contains("reduce")) return "reduction";
-      if (op->contains("scan")) return "scan";
+      if (!op)
+        report_fatal_error(
+            "Ascend overview fragment lacks compiler source operation");
+      if (op->contains("store"))
+        return "writeback";
+      if (op->contains("load"))
+        return "memory_read";
+      if (op->contains("atomic"))
+        return "atomic_memory";
+      if (op->contains("copy"))
+        return "memory_copy";
+      if (op->contains("dot"))
+        return "matrix_compute";
+      if (op->contains("reduce"))
+        return "reduction";
+      if (op->contains("scan"))
+        return "scan";
       return "elementwise_and_address_compute";
     };
     SmallVector<Fragment, 16> fragments;
@@ -619,7 +635,8 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
       for (const auto &fragment : fragments) {
         const auto category = phaseClass(fragment.marker.sourceId);
         SmallVector<uint64_t, 8> emptyCarriers;
-        bool adjacent = !phases.empty() && phases.back().block == fragment.block;
+        bool adjacent =
+            !phases.empty() && phases.back().block == fragment.block;
         if (adjacent) {
           Instruction *next = phases.back().end;
           while (next && next != fragment.marker.call) {
@@ -654,7 +671,8 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
           empty.append(emptyCarriers.begin(), emptyCarriers.end());
         } else {
           phases.push_back(fragment);
-          phaseMembers[fragment.marker.call].push_back(fragment.marker.sourceId);
+          phaseMembers[fragment.marker.call].push_back(
+              fragment.marker.sourceId);
         }
       }
       for (const auto &fragment : fragments)
@@ -663,15 +681,17 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
             {"frontend_column", static_cast<int64_t>(fragment.marker.column)},
             {"original_block", fragment.block},
             {"phase_class", phaseClass(fragment.marker.sourceId)},
-            {"original_instruction_count", static_cast<int64_t>(fragment.instructions)},
+            {"original_instruction_count",
+             static_cast<int64_t>(fragment.instructions)},
             {"original_instructions_sha256", digest(fragment.body)},
             {"original_instructions", fragment.body},
             {"coverage", "summarized_in_containing_phase"}});
       fragments = std::move(phases);
     }
     runtimeActorBinding["detail_level"] = overview ? 1 : 2;
-    runtimeActorBinding["phase_policy"] = overview
-        ? "adjacent_same_block_source_ir_execution_class_v2" : "detailed_fragments_v1";
+    runtimeActorBinding["phase_policy"] =
+        overview ? "adjacent_same_block_source_ir_execution_class_v2"
+                 : "detailed_fragments_v1";
     runtimeActorBinding["layout"] = "ascend_source_timeline_v1";
     runtimeActorBinding["frontend_carrier"] = "source_census_site.v3";
     runtimeActorBinding["header_bytes"] = 64;
@@ -760,9 +780,12 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
             {"original_block", native.block},
             {"original_instruction", instruction},
             {"source_binding", native.sourceBinding},
-            {"status", native.sourceBinding == "containing_original_block_fragment_navigation"
-                           ? "summarized_in_containing_phase" : "unobserved"},
-            {"timing_semantics", "phase_elapsed_includes_scalar_submit_and_wait_context_not_engine_busy"}});
+            {"status", native.sourceBinding ==
+                               "containing_original_block_fragment_navigation"
+                           ? "summarized_in_containing_phase"
+                           : "unobserved"},
+            {"timing_semantics", "phase_elapsed_includes_scalar_submit_and_"
+                                 "wait_context_not_engine_busy"}});
         continue;
       }
       auto site = flagprism_ascend::instrumentNativeTimeline(
@@ -850,7 +873,8 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
         site["phase_class"] = phaseClass(marker.sourceId);
         site["phase_policy_version"] = 2;
         site["scope"] = "adjacent_same_class_fragments_in_original_basic_block";
-        site["timing_semantics"] = "phase_elapsed_not_exclusive_operation_or_engine_busy";
+        site["timing_semantics"] =
+            "phase_elapsed_not_exclusive_operation_or_engine_busy";
       }
       site["clock_marker"] = json::Object{
           {"version", 1},
@@ -872,7 +896,8 @@ static bool instrumentActor(Function &function, uint64_t argumentIndex,
     if (overview) {
       operationPlan["phase_policy_version"] = 2;
       operationPlan["fragment_inventory"] = std::move(phaseInventory);
-      operationPlan["policy"] = "adjacent_same_block_source_ir_execution_class_v2";
+      operationPlan["policy"] =
+          "adjacent_same_block_source_ir_execution_class_v2";
     }
     // Coordinate calls were inserted even when every carrier fragment is empty.
     return true;

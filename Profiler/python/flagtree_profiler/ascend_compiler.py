@@ -277,7 +277,8 @@ def prepare(event):
                 ffts_disabled = disable_ffts(runtime_arch)
             else:
                 ffts_disabled = disable_ffts()
-        abi['ffts_control_present'] = bool(ffts_supported and not ffts_disabled)
+        abi['ffts_control_present'] = bool(ffts_supported
+                                           and not ffts_disabled)
         abi['ffts_basis'] = 'actual_FlagTree_launch_struct_configuration'
         abi['runtime_arch'] = runtime_arch
         driver_source = Path(ascend_utils.__file__).with_name('driver.py')

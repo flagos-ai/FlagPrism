@@ -23,7 +23,8 @@ namespace gpu {
 
 const int getBytesPerClockEntry();
 
-// Timeline v2 preserves the complete timer and an absolute per-observer sequence.
+// Timeline v2 preserves the complete timer and an absolute per-observer
+// sequence.
 const int getBytesPerClockEntry(ModuleOp mod);
 
 const int getCircularHeaderSize();

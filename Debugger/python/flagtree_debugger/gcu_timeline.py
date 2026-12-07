@@ -184,12 +184,14 @@ def prepare_ttir(module, metadata, request, binding):
 
 def transform_compiler_artifact(stage, value, metadata, options):
     execution_timeline = metadata.get("debug_execution_version") == 1
-    sdk_clock = metadata.get("debug_clock_domain") == "enflame.sdk.global_timer"
+    sdk_clock = metadata.get(
+        "debug_clock_domain") == "enflame.sdk.global_timer"
     if stage == "lowering_options":
         from dataclasses import replace
 
         dynamic_words = metadata.get("debug_clock_carrier") == "llvm_i64_words"
-        full_dump = metadata.get("debug_full_dump_payload_bytes_per_instance", 0) > 0
+        full_dump = metadata.get("debug_full_dump_payload_bytes_per_instance",
+                                 0) > 0
         if not dynamic_words and (sdk_clock or full_dump):
             metadata["enable_i64"] = True
             return replace(options, enable_i64=True)
@@ -213,14 +215,17 @@ def transform_compiler_artifact(stage, value, metadata, options):
             from .gcu_clock import identity_library
 
             identity = identity_library(tops_home=tops_home)
-            metadata["debug_clock_identity_library_sha256"] = identity["sha256"]
-            metadata["debug_clock_identity_tool_sha256"] = identity["inputs"]["tool_sha256"]
+            metadata["debug_clock_identity_library_sha256"] = identity[
+                "sha256"]
+            metadata["debug_clock_identity_tool_sha256"] = identity["inputs"][
+                "tool_sha256"]
             libraries["flagprism_clock_identity"] = identity["file"]
         return list(libraries.items())
     if not execution_timeline:
         return value
     if options.arch != "gcu300":
-        raise RuntimeError("FlagPrism execution timeline requires the GCU300 SDK")
+        raise RuntimeError(
+            "FlagPrism execution timeline requires the GCU300 SDK")
     if stage == "gcuir_print_passes":
         metadata["gcu_source_location_provenance"] = "compiler_location_chain"
         return [*value, "mlir-print-debuginfo"]
@@ -228,13 +233,17 @@ def transform_compiler_artifact(stage, value, metadata, options):
         return rewrite_execution_ir(value, metadata)
     if stage == "lowering_passes":
         scope_pass = "--ensure-debug-info-scope-on-llvm-func"
-        return [*(entry for entry in value if entry != scope_pass), "--mlir-print-debuginfo"]
+        return [
+            *(entry for entry in value if entry != scope_pass),
+            "--mlir-print-debuginfo"
+        ]
     if stage == "codegen_input":
         from triton.backends.enflame import toolkit
 
         scoped = preserve_native_locations(value, metadata)
         verified = toolkit.gcu_compiler_opt(scoped, "--mlir-print-debuginfo")
-        metadata["debug_execution_native_ir_sha256"] = hashlib.sha256(verified.encode()).hexdigest()
+        metadata["debug_execution_native_ir_sha256"] = hashlib.sha256(
+            verified.encode()).hexdigest()
         bind_execution_structure(verified, metadata)
         return verified
     if stage == "codegen_binary":

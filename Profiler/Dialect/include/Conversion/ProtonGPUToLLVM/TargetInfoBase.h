@@ -28,10 +28,13 @@ public:
                                       ArrayRef<Value> dependencies,
                                       StringRef marker = {}) const {
     return dependencies.empty() && marker.empty()
-               ? clock(rewriter, loc, isClock64) : Value{};
+               ? clock(rewriter, loc, isClock64)
+               : Value{};
   }
   virtual Value anchorValue(ConversionPatternRewriter &, Location, Value,
-                             Value) const { return {}; }
+                            Value) const {
+    return {};
+  }
 
   // A target must explicitly admit a named timeline getter. Merely carrying a
   // module attribute must never turn another backend's cycles into ns.

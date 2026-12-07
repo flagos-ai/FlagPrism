@@ -27,7 +27,8 @@ def get_launch_receipt_abi():
 
 def get_launch_receipt_source():
     """Return the generated C++ adapter for the host's actual submission worker."""
-    return _RECEIPT_ADAPTER.replace("FLAGPRISM_ABI", get_launch_receipt_abi(), 1)
+    return _RECEIPT_ADAPTER.replace("FLAGPRISM_ABI", get_launch_receipt_abi(),
+                                    1)
 
 
 _RECEIPT_ADAPTER = r"""

@@ -342,14 +342,13 @@ def test_throw(tmp_path: pathlib.Path):
 
 
 @pytest.mark.parametrize("driver_backend, expected", [("hcu", "hcu"),
-                                                       ("amd", "roctracer")])
+                                                      ("amd", "roctracer")])
 def test_detail_resolves_hip_driver(driver_backend, expected):
     from flagtree.profiler.timeline_backends import select_detail_backend
 
     target = SimpleNamespace(backend="hip", arch="gfx938")
-    driver = type("HIPDriver", (), {
-        "__module__": f"triton.backends.{driver_backend}.driver"
-    })()
+    driver = type("HIPDriver", (),
+                  {"__module__": f"triton.backends.{driver_backend}.driver"})()
     assert select_detail_backend(target, driver, None,
                                  public=True).backend == expected
     with pytest.raises(ValueError, match="active"):
@@ -360,7 +359,9 @@ def test_detail_rejects_unknown_hip_driver():
     from flagtree.profiler.timeline_backends import select_detail_backend
 
     with pytest.raises(ValueError, match="cannot select a recorder"):
-        select_detail_backend(SimpleNamespace(backend="hip"), object(), None,
+        select_detail_backend(SimpleNamespace(backend="hip"),
+                              object(),
+                              None,
                               public=True)
 
 

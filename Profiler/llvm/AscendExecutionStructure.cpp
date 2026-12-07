@@ -141,11 +141,11 @@ struct Index {
       for (const DILocation *at = loc->getInlinedAt(); at;
            at = at->getInlinedAt()) {
         charge();
-        inlineChain.push_back(json::Object{
-            {"file", text(at->getFilename())},
-            {"directory", text(at->getDirectory())},
-            {"line", static_cast<int64_t>(at->getLine())},
-            {"column", static_cast<int64_t>(at->getColumn())}});
+        inlineChain.push_back(
+            json::Object{{"file", text(at->getFilename())},
+                         {"directory", text(at->getDirectory())},
+                         {"line", static_cast<int64_t>(at->getLine())},
+                         {"column", static_cast<int64_t>(at->getColumn())}});
       }
       (*out["location"].getAsObject())["inline_chain"] = std::move(inlineChain);
     }
@@ -184,9 +184,11 @@ struct Index {
     for (BasicBlock &block : f)
       for (Instruction &instruction : block) {
         auto *call = dyn_cast<CallBase>(&instruction);
-        auto *assembly = call ? dyn_cast<InlineAsm>(call->getCalledOperand()) : nullptr;
-        if (assembly && assembly->getAsmString().find(
-                            "flagprism.source_census_site.v3:") != std::string::npos &&
+        auto *assembly =
+            call ? dyn_cast<InlineAsm>(call->getCalledOperand()) : nullptr;
+        if (assembly &&
+            assembly->getAsmString().find("flagprism.source_census_site.v3:") !=
+                std::string::npos &&
             call->arg_size() == 6)
           carriers.push_back(call);
       }
@@ -281,7 +283,8 @@ int main(int argc, char **argv) {
           continue;
         auto *tag = dyn_cast<MDString>(annotation->getOperand(1));
         auto *value = dyn_cast<ValueAsMetadata>(annotation->getOperand(0));
-        auto *function = value ? dyn_cast<Function>(value->getValue()) : nullptr;
+        auto *function =
+            value ? dyn_cast<Function>(value->getValue()) : nullptr;
         if (tag && tag->getString() == "kernel" && function &&
             !function->isDeclaration())
           entries.push_back(function->getName());

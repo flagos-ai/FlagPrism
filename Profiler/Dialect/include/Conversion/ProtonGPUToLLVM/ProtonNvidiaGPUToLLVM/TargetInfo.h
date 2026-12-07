@@ -18,11 +18,10 @@ public:
               bool isClock64) const override;
 
   Value clockWithDependencies(ConversionPatternRewriter &rewriter, Location loc,
-                              bool isClock64,
-                              ArrayRef<Value> dependencies,
+                              bool isClock64, ArrayRef<Value> dependencies,
                               StringRef marker) const override;
   Value anchorValue(ConversionPatternRewriter &rewriter, Location loc,
-                     Value counter, Value bits) const override;
+                    Value counter, Value bits) const override;
 
   bool supportsTimelineTimer(StringRef name) const override {
     return name == "nvidia.globaltimer.ns";

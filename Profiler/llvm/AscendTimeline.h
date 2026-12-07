@@ -2,13 +2,13 @@
 // the real compiler carrier. This does not certify region bounds or clocks.
 #pragma once
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
-#include "llvm/IR/Dominators.h"
-#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <cstdint>
 
 namespace flagprism_ascend {
@@ -98,7 +98,8 @@ struct TimelinePrivateState {
     llvm::IRBuilder<> b(&*function.getEntryBlock().getFirstInsertionPt());
     for (unsigned field = 0; field < 4; ++field)
       for (unsigned slot = 0; slot < 2; ++slot) {
-        auto *value = b.CreateAlloca(b.getInt64Ty(), nullptr, "timeline.private");
+        auto *value =
+            b.CreateAlloca(b.getInt64Ty(), nullptr, "timeline.private");
         b.CreateStore(b.getInt64(0), value);
         values[field][slot] = value;
         promotable.push_back(value);
@@ -106,8 +107,8 @@ struct TimelinePrivateState {
   }
   llvm::Value *get(llvm::IRBuilder<> &b, Field field, llvm::Value *program) {
     return b.CreateSelect(b.CreateICmpEQ(program, b.getInt64(0)),
-        b.CreateLoad(b.getInt64Ty(), values[field][0]),
-        b.CreateLoad(b.getInt64Ty(), values[field][1]));
+                          b.CreateLoad(b.getInt64Ty(), values[field][0]),
+                          b.CreateLoad(b.getInt64Ty(), values[field][1]));
   }
   void set(llvm::IRBuilder<> &b, Field field, llvm::Value *program,
            llvm::Value *value) {
@@ -128,14 +129,21 @@ struct TimelinePrivateState {
         llvm::IRBuilder<> b(ret);
         auto *flags = b.CreateLoad(b.getInt64Ty(), values[Flags][slot]);
         auto *thenTerminator = llvm::SplitBlockAndInsertIfThen(
-            b.CreateICmpNE(b.CreateAnd(flags, b.getInt64(1)), b.getInt64(0)), ret, false);
+            b.CreateICmpNE(b.CreateAnd(flags, b.getInt64(1)), b.getInt64(0)),
+            ret, false);
         llvm::IRBuilder<> publish(thenTerminator);
-        auto *base = publish.CreateMul(publish.CreateAdd(actor,
-            publish.getInt64(slot * kTimelineActorSlots)),
-            publish.getInt64(kTimelineHeaderWords + capacity * kTimelineRecordWords));
+        auto *base = publish.CreateMul(
+            publish.CreateAdd(actor,
+                              publish.getInt64(slot * kTimelineActorSlots)),
+            publish.getInt64(kTimelineHeaderWords +
+                             capacity * kTimelineRecordWords));
         for (auto field : {Attempt, Dropped, Flags, Cursor}) {
-          const unsigned word = field == Cursor ? 1 : field == Attempt ? 2 : field == Dropped ? 3 : 7;
-          timelineStore(publish, pointer, publish.CreateAdd(base, publish.getInt64(word)),
+          const unsigned word = field == Cursor    ? 1
+                                : field == Attempt ? 2
+                                : field == Dropped ? 3
+                                                   : 7;
+          timelineStore(
+              publish, pointer, publish.CreateAdd(base, publish.getInt64(word)),
               publish.CreateLoad(publish.getInt64Ty(), values[field][slot]));
         }
       }
@@ -161,24 +169,35 @@ inline llvm::Value *beginTimeline(llvm::Instruction *position,
   auto word = [&](uint64_t offset) {
     return selectedBuilder.CreateAdd(base, selectedBuilder.getInt64(offset));
   };
-  llvm::Value *flags = state ? state->get(selectedBuilder, TimelinePrivateState::Flags, program)
-                            : timelineLoad(selectedBuilder, pointer, word(7));
-  auto *initialized = selectedBuilder.CreateOr(flags, selectedBuilder.CreateOr(
-      selectedBuilder.getInt64(1), selectedBuilder.CreateShl(actorCount, selectedBuilder.getInt64(8))));
+  llvm::Value *flags =
+      state ? state->get(selectedBuilder, TimelinePrivateState::Flags, program)
+            : timelineLoad(selectedBuilder, pointer, word(7));
+  auto *initialized = selectedBuilder.CreateOr(
+      flags,
+      selectedBuilder.CreateOr(
+          selectedBuilder.getInt64(1),
+          selectedBuilder.CreateShl(actorCount, selectedBuilder.getInt64(8))));
   llvm::Instruction *initTerminator = thenTerminator;
   if (state)
     initTerminator = llvm::SplitBlockAndInsertIfThen(
-        selectedBuilder.CreateICmpEQ(selectedBuilder.CreateAnd(flags, selectedBuilder.getInt64(1)),
-                                    selectedBuilder.getInt64(0)), thenTerminator, false);
+        selectedBuilder.CreateICmpEQ(
+            selectedBuilder.CreateAnd(flags, selectedBuilder.getInt64(1)),
+            selectedBuilder.getInt64(0)),
+        thenTerminator, false);
   llvm::IRBuilder<> initialize(initTerminator);
-  auto initWord = [&](uint64_t offset) { return initialize.CreateAdd(base, initialize.getInt64(offset)); };
+  auto initWord = [&](uint64_t offset) {
+    return initialize.CreateAdd(base, initialize.getInt64(offset));
+  };
   timelineStore(initialize, pointer, initWord(4), program);
   timelineStore(initialize, pointer, initWord(5), actor);
   timelineStore(initialize, pointer, initWord(6), physicalBlock);
   timelineStore(initialize, pointer, initWord(7), initialized);
-  timelineStore(initialize, pointer, initWord(0), initialize.getInt64(kTimelineMagic));
+  timelineStore(initialize, pointer, initWord(0),
+                initialize.getInt64(kTimelineMagic));
   selectedBuilder.SetInsertPoint(thenTerminator);
-  if (state) state->set(selectedBuilder, TimelinePrivateState::Flags, program, initialized);
+  if (state)
+    state->set(selectedBuilder, TimelinePrivateState::Flags, program,
+               initialized);
   auto *tick = timelineTick(selectedBuilder, clockLocation);
   auto *tail = position->getParent();
   auto *phi = llvm::PHINode::Create(b.getInt64Ty(), 2, "timeline.start",
@@ -192,8 +211,7 @@ inline void endTimeline(llvm::Instruction *position, llvm::Value *pointer,
                         llvm::Value *program, llvm::Value *lastProgram,
                         llvm::Value *actor, llvm::Value *physicalBlock,
                         llvm::Value *start, uint64_t capacity, uint32_t site,
-                        uint32_t semantic,
-                        const llvm::DebugLoc &clockLocation,
+                        uint32_t semantic, const llvm::DebugLoc &clockLocation,
                         llvm::Value *checkpointTick = nullptr,
                         TimelinePrivateState *state = nullptr) {
   llvm::IRBuilder<> b(position);
@@ -206,19 +224,28 @@ inline void endTimeline(llvm::Instruction *position, llvm::Value *pointer,
   auto word = [&](uint64_t offset) {
     return s.CreateAdd(base, s.getInt64(offset));
   };
-  llvm::Value *attempt = state ? state->get(s, TimelinePrivateState::Attempt, program)
-                              : timelineLoad(s, pointer, word(2));
+  llvm::Value *attempt =
+      state ? state->get(s, TimelinePrivateState::Attempt, program)
+            : timelineLoad(s, pointer, word(2));
   auto *saturated = s.CreateICmpEQ(attempt, s.getInt64(kTimelineMaxCount));
-  auto *nextAttempt = s.CreateSelect(saturated, attempt, s.CreateAdd(attempt, s.getInt64(1)));
-  if (state) state->set(s, TimelinePrivateState::Attempt, program, nextAttempt);
-  else timelineStore(s, pointer, word(2), nextAttempt);
-  llvm::Value *flags = state ? state->get(s, TimelinePrivateState::Flags, program)
-                            : timelineLoad(s, pointer, word(7));
-  auto *nextFlags = s.CreateOr(flags, s.CreateSelect(saturated, s.getInt64(2), s.getInt64(0)));
-  if (state) state->set(s, TimelinePrivateState::Flags, program, nextFlags);
-  else timelineStore(s, pointer, word(7), nextFlags);
-  llvm::Value *cursor = state ? state->get(s, TimelinePrivateState::Cursor, program)
-                             : timelineLoad(s, pointer, word(1));
+  auto *nextAttempt =
+      s.CreateSelect(saturated, attempt, s.CreateAdd(attempt, s.getInt64(1)));
+  if (state)
+    state->set(s, TimelinePrivateState::Attempt, program, nextAttempt);
+  else
+    timelineStore(s, pointer, word(2), nextAttempt);
+  llvm::Value *flags = state
+                           ? state->get(s, TimelinePrivateState::Flags, program)
+                           : timelineLoad(s, pointer, word(7));
+  auto *nextFlags = s.CreateOr(
+      flags, s.CreateSelect(saturated, s.getInt64(2), s.getInt64(0)));
+  if (state)
+    state->set(s, TimelinePrivateState::Flags, program, nextFlags);
+  else
+    timelineStore(s, pointer, word(7), nextFlags);
+  llvm::Value *cursor =
+      state ? state->get(s, TimelinePrivateState::Cursor, program)
+            : timelineLoad(s, pointer, word(1));
   llvm::Instruction *successTerminator = nullptr, *dropTerminator = nullptr;
   llvm::SplitBlockAndInsertIfThenElse(
       s.CreateICmpULT(cursor, s.getInt64(capacity)), selectedTerminator,
@@ -250,21 +277,32 @@ inline void endTimeline(llvm::Instruction *position, llvm::Value *pointer,
   // Readers wait for actual kernel/transfer completion; no new device barrier
   // or cross-actor shared header is inserted by this writer.
   auto *nextCursor = success.CreateAdd(cursor, success.getInt64(1));
-  if (state) state->set(success, TimelinePrivateState::Cursor, program, nextCursor);
-  else timelineStore(success, pointer, success.CreateAdd(base, success.getInt64(1)), nextCursor);
+  if (state)
+    state->set(success, TimelinePrivateState::Cursor, program, nextCursor);
+  else
+    timelineStore(success, pointer,
+                  success.CreateAdd(base, success.getInt64(1)), nextCursor);
   llvm::IRBuilder<> drop(dropTerminator);
   auto *dropAddress = drop.CreateAdd(base, drop.getInt64(3));
-  llvm::Value *oldDrop = state ? state->get(drop, TimelinePrivateState::Dropped, program)
-                             : timelineLoad(drop, pointer, dropAddress);
+  llvm::Value *oldDrop =
+      state ? state->get(drop, TimelinePrivateState::Dropped, program)
+            : timelineLoad(drop, pointer, dropAddress);
   auto *nextDrop = drop.CreateSelect(
       drop.CreateICmpEQ(oldDrop, drop.getInt64(kTimelineMaxCount)), oldDrop,
       drop.CreateAdd(oldDrop, drop.getInt64(1)));
-  if (state) state->set(drop, TimelinePrivateState::Dropped, program, nextDrop);
-  else timelineStore(drop, pointer, dropAddress, nextDrop);
-  llvm::Value *oldFlags = state ? state->get(drop, TimelinePrivateState::Flags, program)
-      : timelineLoad(drop, pointer, drop.CreateAdd(base, drop.getInt64(7)));
+  if (state)
+    state->set(drop, TimelinePrivateState::Dropped, program, nextDrop);
+  else
+    timelineStore(drop, pointer, dropAddress, nextDrop);
+  llvm::Value *oldFlags =
+      state
+          ? state->get(drop, TimelinePrivateState::Flags, program)
+          : timelineLoad(drop, pointer, drop.CreateAdd(base, drop.getInt64(7)));
   auto *droppedFlags = drop.CreateOr(oldFlags, drop.getInt64(4));
-  if (state) state->set(drop, TimelinePrivateState::Flags, program, droppedFlags);
-  else timelineStore(drop, pointer, drop.CreateAdd(base, drop.getInt64(7)), droppedFlags);
+  if (state)
+    state->set(drop, TimelinePrivateState::Flags, program, droppedFlags);
+  else
+    timelineStore(drop, pointer, drop.CreateAdd(base, drop.getInt64(7)),
+                  droppedFlags);
 }
 } // namespace flagprism_ascend

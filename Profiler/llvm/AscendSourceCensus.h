@@ -20,7 +20,8 @@ inline void appendCensus(llvm::Instruction *position, llvm::Value *pointer,
     llvm::report_fatal_error(
         "Ascend census column exceeds physical reserved stride");
   const uint64_t headerBytes = physicalVersion == 3 ? 64 : kCensusHeaderBytes;
-  const uint64_t strideColumns = physicalVersion == 3 ? ((columns + 7) / 8) * 8 : columns;
+  const uint64_t strideColumns =
+      physicalVersion == 3 ? ((columns + 7) / 8) * 8 : columns;
   llvm::IRBuilder<> builder(position);
   auto *i32 = builder.getInt32Ty();
   auto *cell = builder.CreateAdd(
