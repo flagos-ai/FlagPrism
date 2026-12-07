@@ -101,6 +101,8 @@ class LLVMTimelineHook(LateTimelineHook):
                     if _allocation._profile_allocator.get() is self.allocator:
                         _allocation.set_profile_allocator(previous_allocator)
 
+                self.allocator.recording_mode = mode
+                stack.callback(setattr, self.allocator, "recording_mode", None)
                 _allocation.set_profile_allocator(self.allocator)
                 stack.callback(restore_allocator)
             _replace(stack, JITFunction, 'run', run)

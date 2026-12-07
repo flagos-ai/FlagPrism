@@ -247,9 +247,12 @@ def transform_compiler_artifact(stage, value, metadata, options):
     if options.arch != "gcu300":
         raise RuntimeError(
             "FlagPrism execution timeline requires the GCU300 SDK")
-    if stage == "gcuir_print_passes":
+    if stage in ("print_debug_info", "gcuir_print_passes"):
         metadata["gcu_source_location_provenance"] = "compiler_location_chain"
-        return [*value, "mlir-print-debuginfo"]
+        # Earlier FlagTree GCU bridges take the same request as a pass list.
+        return True if stage == "print_debug_info" else [
+            *value, "mlir-print-debuginfo"
+        ]
     if stage == "gcuir":
         return rewrite_execution_ir(value, metadata)
     if stage == "lowering_passes":

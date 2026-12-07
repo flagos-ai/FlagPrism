@@ -150,12 +150,13 @@ class Instrumentation(RecordingHook):
     def transform_optimized_llvm(self, llvm_text, metadata):
         """Text callback after optimization; never an MLIR pass manager hook."""
         callback = self.manager.get("optimized_llvm")
-        if callback is None:
-            return llvm_text
-        result = callback(llvm_text, metadata)
+        result = callback(llvm_text,
+                          metadata) if callback is not None else llvm_text
         if not isinstance(result, str) or not result.strip():
             raise RuntimeError(
                 "Optimized LLVM callback must return nonempty text")
+        if metadata.get("profile_scratch_size", 0) > 0:
+            metadata["flagprism_recorded"] = True
         return result
 
     def load_dialects(self, ctx):
@@ -341,6 +342,24 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         if self.timeline:
             self._init_timeline()
 
+    def _recording_mode(self):
+        mode = str(self.mode)
+        if self.automatic:
+            mode += (
+                f":automatic={AUTOMATIC_INVENTORY_VERSION}:control_policy={AUTOMATIC_SELECTION_POLICY_VERSION}"
+                f":source_metadata=1:max_sites={self.max_sites}")
+        if self.census:
+            mode += ":source_census=1:partition_observers=2"
+        if self.timeline:
+            mode += (getattr(
+                self, "timeline_cache_options",
+                ":timeline_timer=1:timeline_record=3:timeline_storage=1:timeline_plan=1:timeline_boundary=3:timeline_marker=1"
+            ) + ":deps=" + self._timeline_cache_key)
+        if self.selected_programs is not None:
+            mode += ":selected_programs=" + ",".join(
+                map(str, self.selected_programs))
+        return mode
+
     def activate(self):
         if InstrumentationHook.active_count > 0:
             raise RuntimeError(
@@ -373,6 +392,8 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                 raise RuntimeError(
                     'Timeline hook is not yet implemented on this backend')
             self._timeline_cache_key = self._timeline_fingerprint()
+
+        recording_mode = self._recording_mode()
 
         device = triton.runtime.driver.active.get_current_device()
         max_shared_mem = triton.runtime.driver.active.utils.get_device_properties(
@@ -448,11 +469,11 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                 raise
 
         self._compiler.instrumentation = self._installed_instrumentation
+        self.allocator.recording_mode = recording_mode
         _allocation.set_profile_allocator(self.allocator)
 
         original_run = JITFunction.run
 
-        original_mode = self.mode
         instrumentation_hook = self
         # Each closure owns one activation epoch. Reactivating this hook must
         # never revive an older closure retained by a third-party wrapper.
@@ -484,22 +505,7 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                     'Concurrent NVIDIA instrumented JIT launches are unsupported'
                 )
             try:
-                kwargs["instrumentation_mode"] = str(original_mode)
-                if instrumentation_hook.automatic:
-                    kwargs[
-                        "instrumentation_mode"] += f':automatic={AUTOMATIC_INVENTORY_VERSION}:control_policy={AUTOMATIC_SELECTION_POLICY_VERSION}:source_metadata=1:max_sites={instrumentation_hook.max_sites}'
-                if instrumentation_hook.census:
-                    kwargs[
-                        'instrumentation_mode'] += ':source_census=1:partition_observers=2'
-                if instrumentation_hook.timeline:
-                    kwargs['instrumentation_mode'] += (getattr(
-                        instrumentation_hook, 'timeline_cache_options',
-                        ':timeline_timer=1:timeline_record=3:timeline_storage=1:timeline_plan=1:timeline_boundary=3:timeline_marker=1'
-                    ) + ':deps=' + instrumentation_hook._timeline_cache_key)
-                if instrumentation_hook.selected_programs is not None:
-                    kwargs[
-                        "instrumentation_mode"] += ':selected_programs=' + ','.join(
-                            map(str, instrumentation_hook.selected_programs))
+                kwargs["instrumentation_mode"] = recording_mode
                 return run_with_instrumentation(original_run, jit_function,
                                                 args, kwargs)
             except BaseException as error:
@@ -538,7 +544,8 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         if JITFunction.run is self._installed_run:
             JITFunction.run = self._previous_run
 
-        # Reset profile allocator
+        # Retained kernels can only reuse scratch from an active matching session.
+        self.allocator.recording_mode = None
         if _allocation._profile_allocator.get() is self.allocator:
             _allocation.set_profile_allocator(self._previous_allocator)
 
