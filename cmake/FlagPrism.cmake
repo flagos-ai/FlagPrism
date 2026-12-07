@@ -21,7 +21,7 @@ option(TRITON_BUILD_FLAGPRISM
        ${_flagprism_default})
 
 # FlagPrism：register the MetaX backend and MACA alias.
-set(_flagprism_supported_backends all ascend mthreads tianshu enflame nvidia metax hcu)
+set(_flagprism_supported_backends all ascend mthreads tianshu enflame nvidia amd metax hcu)
 if(FLAGTREE_BACKEND STREQUAL "metax" OR FLAGTREE_BACKEND STREQUAL "maca")
   set(FLAGPRISM_BACKEND "metax" CACHE STRING "FlagPrism backend" )
 endif()
@@ -46,10 +46,13 @@ elseif(FLAGTREE_BACKEND STREQUAL "mthreads" OR
 elseif(FLAGTREE_BACKEND STREQUAL "nvidia" OR
        FLAGTREE_BACKEND STREQUAL "cuda")
   set(_flagprism_backend_default "nvidia")
+elseif(FLAGTREE_BACKEND MATCHES "^(amd|hip|rocm)$")
+  set(_flagprism_backend_default "amd")
 endif()
+list(JOIN _flagprism_supported_backends ", " _flagprism_backend_choices)
 if(NOT FLAGPRISM_BACKEND)
   set(FLAGPRISM_BACKEND "${_flagprism_backend_default}" CACHE STRING
-      "FlagPrism vendor backend to compile (all, ascend, mthreads, tianshu, enflame, nvidia, metax, or hcu)" FORCE)
+      "FlagPrism vendor backend to compile" FORCE)
 endif()
 string(TOLOWER "${FLAGPRISM_BACKEND}" FLAGPRISM_BACKEND)
 # FlagPrism: accept the CUDA spelling used by existing FlagTree build
@@ -58,17 +61,12 @@ if(FLAGPRISM_BACKEND STREQUAL "cuda")
   set(FLAGPRISM_BACKEND "nvidia")
 endif()
 # FlagPrism：expose MetaX in CMake configuration tools.
-set_property(CACHE FLAGPRISM_BACKEND PROPERTY STRINGS all ascend mthreads tianshu enflame nvidia metax hcu)
+set_property(CACHE FLAGPRISM_BACKEND PROPERTY STRINGS ${_flagprism_supported_backends})
 # FlagPrism end
 if(NOT FLAGPRISM_BACKEND IN_LIST _flagprism_supported_backends)
   message(FATAL_ERROR
     "Unsupported FLAGPRISM_BACKEND='${FLAGPRISM_BACKEND}'. "
-    "Choose all, ascend, mthreads, tianshu, enflame, nvidia, metax, or hcu.")
-endif()
-set(FLAGPRISM_BUILD_VENDOR_LOWERING OFF)
-if(FLAGPRISM_BACKEND STREQUAL "all" OR
-   FLAGPRISM_BACKEND STREQUAL "nvidia")
-  set(FLAGPRISM_BUILD_VENDOR_LOWERING ON)
+    "Choose one of: ${_flagprism_backend_choices}.")
 endif()
 message(STATUS "FlagPrism vendor backend: ${FLAGPRISM_BACKEND}")
 
@@ -124,7 +122,7 @@ function(flagprism_apply_backend_compile_definitions target)
 endfunction()
 
 function(flagprism_enable_debugger_runtime target)
-  if(FLAGPRISM_BACKEND STREQUAL "hcu")
+  if(FLAGPRISM_BACKEND MATCHES "^(amd|hcu)$")
     flagtree_debugger_enable_hip(${target})
     return()
   endif()

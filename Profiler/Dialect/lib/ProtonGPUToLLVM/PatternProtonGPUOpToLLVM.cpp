@@ -6,42 +6,126 @@
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/PatternMatch.h"
-#include "third_party/nvidia/include/TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include <string>
 
 namespace mlir::triton {
 namespace proton::gpu {
 
 namespace {
 
-Value getLinearId(Location loc, ConversionPatternRewriter &rewriter) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  // Note:
-  // 1. We compute use i64 data type to compute and then truncate to i32
-  // to support various backend intrinsics (e.g. amd).
-  // 2. We avoid using the targetInfo's programId() because of its coupling
-  // with cluster id in Nvidia TritonGPU's llvm lowering.
-  Value pidX = rewriter.create<arith::IndexCastOp>(
-      loc, i64_ty,
-      rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::x));
-  Value pidY = rewriter.create<arith::IndexCastOp>(
-      loc, i64_ty,
-      rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::y));
-  Value pidZ = rewriter.create<arith::IndexCastOp>(
-      loc, i64_ty,
-      rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::z));
+struct CensusStoreOpConversion
+    : public ConvertOpToLLVMPattern<proton::gpu::CensusStoreOp> {
+  using ConvertOpToLLVMPattern<
+      proton::gpu::CensusStoreOp>::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(proton::gpu::CensusStoreOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    // One physical lane owns each site cell for its declared logical observer.
+    // No other program can address this program's per-CTA scratch segment.
+    auto threads = op->getAttrOfType<IntegerAttr>("census_observer_threads");
+    auto actorOffset =
+        op->getAttrOfType<IntegerAttr>("census_actor_word_offset");
+    int64_t observerThreads = threads ? threads.getInt() : 0;
+    int64_t base = actorOffset ? actorOffset.getInt() : 0;
+    Value thread = getRawThreadId(rewriter, loc);
+    // A contiguous partition interval of P threads contains exactly one
+    // multiple of P, independent of its assigned physical warp start. This is a
+    // logical partition observer, not a claim that its physical warp ID equals
+    // actor ID.
+    Value writer = b.icmp_eq(
+        observerThreads ? b.urem(thread, b.i32_val(observerThreads)) : thread,
+        b.i32_val(0));
+    Block *before = op->getBlock();
+    Block *body = rewriter.splitBlock(before, op->getIterator());
+    Block *after = rewriter.splitBlock(body, op->getIterator());
+    rewriter.setInsertionPointToEnd(before);
+    rewriter.create<cf::CondBranchOp>(loc, writer, body, after);
+    rewriter.setInsertionPointToStart(body);
+    auto ptrTy = adaptor.getScratchPtr().getType();
+    Value countPtr = b.gep(ptrTy, i32_ty, adaptor.getScratchPtr(),
+                           b.i32_val(base + op.getScopeId() * 2));
+    Value flagsPtr = b.gep(ptrTy, i32_ty, adaptor.getScratchPtr(),
+                           b.i32_val(base + op.getScopeId() * 2 + 1));
+    Value count = b.load(i32_ty, countPtr);
+    Value flags = b.load(i32_ty, flagsPtr);
+    Value full = b.icmp_eq(count, b.i32_val(-1));
+    Value next = b.select(full, count, b.add(count, b.i32_val(1)));
+    Value newFlags = b.or_(
+        flags, b.or_(b.i32_val(1), b.select(full, b.i32_val(2), b.i32_val(0))));
+    b.store(next, countPtr);
+    b.store(newFlags, flagsPtr);
+    rewriter.create<cf::BranchOp>(loc, after);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
 
-  Value gridDimX = rewriter.create<arith::IndexCastOp>(
-      loc, i64_ty,
-      rewriter.create<::mlir::gpu::GridDimOp>(loc, mlir::gpu::Dimension::x));
-  Value gridDimY = rewriter.create<arith::IndexCastOp>(
-      loc, i64_ty,
-      rewriter.create<::mlir::gpu::GridDimOp>(loc, mlir::gpu::Dimension::y));
-  Value linearId =
-      b.trunc(i32_ty, b.add(b.add(pidX, b.mul(pidY, gridDimX)),
-                            b.mul(pidZ, b.mul(gridDimX, gridDimY))));
-  return linearId;
+// Normalize scalar storage bits without numerical conversion (including fp16,
+// bf16 and pointers). No arithmetic salt or application value is introduced.
+static Value boundaryBits(Value value, Location loc,
+                          ConversionPatternRewriter &rewriter) {
+  Type type = value.getType();
+  if (isa<LLVM::LLVMPointerType>(type))
+    return rewriter.create<LLVM::PtrToIntOp>(loc, i64_ty, value);
+  if (auto fp = dyn_cast<FloatType>(type)) {
+    auto integer = IntegerType::get(rewriter.getContext(), fp.getWidth());
+    value = rewriter.create<LLVM::BitcastOp>(loc, integer, value);
+    type = integer;
+  }
+  auto integer = dyn_cast<IntegerType>(type);
+  if (!integer || (integer.getWidth() > 32 && integer.getWidth() != 64))
+    return {};
+  if (integer.getWidth() < 32)
+    value = rewriter.create<LLVM::ZExtOp>(loc, i32_ty, value);
+  return value;
 }
+
+struct BoundaryAnchorOpConversion
+    : public ConvertOpToLLVMPattern<BoundaryAnchorOp> {
+  BoundaryAnchorOpConversion(LLVMTypeConverter &converter,
+                             const TargetInfoBase &targetInfo,
+                             PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<BoundaryAnchorOp>(converter, benefit),
+        targetInfo(targetInfo) {}
+  LogicalResult
+  matchAndRewrite(BoundaryAnchorOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto values = unpackLLElements(loc, adaptor.getInput(), rewriter);
+    for (Value &value : values) {
+      Type original = value.getType();
+      Value bits = boundaryBits(value, loc, rewriter);
+      if (!bits)
+        return op.emitError(
+            "Unsupported timeline boundary scalar storage type");
+      Value forwarded =
+          targetInfo.anchorValue(rewriter, loc, adaptor.getCounter(), bits);
+      if (!forwarded)
+        return op.emitError(
+            "Target does not implement compiler boundary anchors");
+      if (isa<LLVM::LLVMPointerType>(original))
+        value = rewriter.create<LLVM::IntToPtrOp>(loc, original, forwarded);
+      else {
+        unsigned width = original.getIntOrFloatBitWidth();
+        Type integer = IntegerType::get(rewriter.getContext(), width);
+        if (width < 32)
+          forwarded = rewriter.create<LLVM::TruncOp>(loc, integer, forwarded);
+        value = isa<FloatType>(original)
+                    ? rewriter.create<LLVM::BitcastOp>(loc, original, forwarded)
+                          .getResult()
+                    : forwarded;
+      }
+    }
+    Value result = packLLElements(loc, getTypeConverter(), values, rewriter,
+                                  op.getResult().getType());
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+  const TargetInfoBase &targetInfo;
+};
 
 struct ReadCounterOpConversion
     : public ConvertOpToLLVMPattern<mlir::triton::proton::gpu::ReadCounterOp> {
@@ -59,7 +143,51 @@ struct ReadCounterOpConversion
     bool isClock64 = false;
     auto intType = mlir::cast<IntegerType>(op.getResult().getType());
     isClock64 = intType.getWidth() == 64;
-    Value clock = targetInfo.clock(rewriter, op.getLoc(), isClock64);
+    auto module = op->getParentOfType<ModuleOp>();
+    if (auto attr = module->getAttr("proton.timeline_timer")) {
+      auto timer = dyn_cast<StringAttr>(attr);
+      auto version =
+          module->getAttrOfType<IntegerAttr>("proton.timeline_timer_version");
+      auto recordVersion =
+          module->getAttrOfType<IntegerAttr>("proton.timeline_record_version");
+      if (module->hasAttr("proton.timeline_record_version") &&
+          (!recordVersion || !recordVersion.getType().isInteger(32) ||
+           (recordVersion.getInt() != 2 && recordVersion.getInt() != 3))) {
+        op.emitError("Unsupported timeline record version");
+        return failure();
+      }
+      if (!timer || !version || version.getInt() != 1 || !isClock64 ||
+          !targetInfo.supportsTimelineTimer(timer.getValue())) {
+        op.emitError("Unsupported timeline getter/version or non-64-bit read");
+        return failure();
+      }
+    }
+    SmallVector<Value> dependencies;
+    for (Value dependency : adaptor.getDependencies())
+      for (Value scalar : unpackLLElements(op.getLoc(), dependency, rewriter)) {
+        Value bits = boundaryBits(scalar, op.getLoc(), rewriter);
+        if (!bits)
+          return op.emitError("Unsupported timeline counter dependency type");
+        dependencies.push_back(bits);
+      }
+    std::string marker;
+    if (module->hasAttr("proton.timeline_marker_version")) {
+      auto version =
+          module->getAttrOfType<IntegerAttr>("proton.timeline_marker_version");
+      auto site = op->getAttrOfType<IntegerAttr>("proton.timeline_site_id");
+      auto start = op->getAttrOfType<BoolAttr>("proton.timeline_is_start");
+      if (!version || !version.getType().isInteger(32) ||
+          version.getInt() != 1 || !site || !site.getType().isInteger(32) ||
+          site.getInt() < 0 || site.getInt() > 0x7fffffff || !start)
+        return op.emitError(
+            "Missing or invalid timeline counter marker identity");
+      marker = "flagprism_timeline_v1_site_" + std::to_string(site.getInt()) +
+               (start.getValue() ? "_entry" : "_exit");
+    }
+    Value clock = targetInfo.clockWithDependencies(
+        rewriter, op.getLoc(), isClock64, dependencies, marker);
+    if (!clock)
+      return op.emitError("Target does not implement counter dependencies");
     rewriter.replaceOp(op, clock);
     return success();
   }
@@ -87,12 +215,12 @@ struct FinalizeOpConversion
 
     auto mod = op.getOperation()->getParentOfType<ModuleOp>();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    const int bytesPerEntry = proton::gpu::getBytesPerClockEntry();
+    const int bytesPerEntry = proton::gpu::getBytesPerClockEntry(mod);
     const int wordsPerEntry = bytesPerEntry / 4; // 1 word = 4 bytes
 
     int numWarps = getTotalNumWarps(mod);
 
-    Value threadId = getThreadId(rewriter, loc);
+    Value threadId = getRawThreadId(rewriter, loc);
     Value warpId = b.udiv(
         threadId,
         b.i32_val(triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod)));
@@ -125,7 +253,28 @@ struct FinalizeOpConversion
     Value gmemWarpIndexPtr =
         b.gep(scratchPtrTy, i32_ty, scratchPtr, warpIndexOffset);
     Value index = b.load(i32_ty, segmentObj.indexPtr);
-    b.store(index, gmemWarpIndexPtr);
+    if (bytesPerEntry == 16 || bytesPerEntry == 32) {
+      // A single lane publishes each observer counter. Other lanes have private
+      // counters and must not race this global metadata store.
+      Value lane = b.urem(
+          threadId,
+          b.i32_val(triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod)));
+      Value publish = b.and_(b.icmp_eq(lane, b.i32_val(0)),
+                             getProgramCollectionPredicate(mod, loc, rewriter));
+      Block *before = op->getBlock();
+      Block *after = rewriter.splitBlock(before, op->getIterator());
+      Block *write = rewriter.createBlock(after);
+      rewriter.setInsertionPointToEnd(before);
+      rewriter.create<cf::CondBranchOp>(loc, publish, write, after);
+      rewriter.setInsertionPointToStart(write);
+      b.store(index, gmemWarpIndexPtr);
+      rewriter.create<cf::BranchOp>(loc, after);
+      rewriter.setInsertionPoint(op);
+      isFirstThread = b.and_(isFirstThread,
+                             getProgramCollectionPredicate(mod, loc, rewriter));
+    } else {
+      b.store(index, gmemWarpIndexPtr);
+    }
 
     Block *prevBlock = op->getBlock();
     // Add the 'if' block.
@@ -150,7 +299,9 @@ struct FinalizeOpConversion
       b.store(load, gmemPtr);
     };
     // Write back 'preamble'.
-    Value preamble = b.i32_val(0xdeadbeef);
+    Value preamble = b.i32_val(bytesPerEntry == 32   ? 0x46505433
+                               : bytesPerEntry == 16 ? 0x46505432
+                                                     : 0xdeadbeef);
     Value gmemPreambleOffset = b.i32_val(0);
     Value gmemPreamblePtr =
         b.gep(scratchPtrTy, i32_ty, scratchPtr, gmemPreambleOffset);
@@ -159,7 +310,7 @@ struct FinalizeOpConversion
     // Write back 'program id'.
     Value gmemPidOffset = b.i32_val(1);
     Value gmemPidPtr = b.gep(scratchPtrTy, i32_ty, scratchPtr, gmemPidOffset);
-    Value pid = getLinearId(loc, rewriter);
+    Value pid = getLinearCTAId(loc, rewriter);
     b.store(pid, gmemPidPtr);
 
     // Write back 'hw id'.
@@ -178,32 +329,64 @@ struct FinalizeOpConversion
     rewriter.setInsertionPointToEnd(prevBlock);
     rewriter.create<cf::CondBranchOp>(loc, isFirstThread, ifBlock, thenBlock);
 
-    // Write back the data.
-    const int upper = bufferSizeInWords - wordsPerEntry;
-    rewriter.setInsertionPointToEnd(ifBlock);
-    Value initIdx = b.i32_val(0);
-    Value wbBaseOffset = b.i32_val(metadataWordSize);
+    // Each warp master copies its own retained prefix. Its local counter is
+    // authoritative, so no cross-warp synchronization or global counter reads
+    // are needed. Once a segment wraps, the entire ring remains live.
+    rewriter.setInsertionPoint(prevBlock->getTerminator());
+    auto selectedIds = op.getSegment().getType().getSelectIds();
+    const int segmentWords =
+        bufferSizeInWords /
+        (selectedIds.empty() ? numWarps : selectedIds.size());
+    Value rawThreadId = getRawThreadId(rewriter, loc);
+    Value laneId = b.urem(
+        rawThreadId,
+        b.i32_val(triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod)));
+    Value retainedWords = b.select(b.icmp_ult(index, b.i32_val(segmentWords)),
+                                   index, b.i32_val(segmentWords));
+    const bool warpSpecialized = numWarps != triton::gpu::lookupNumWarps(mod);
+    Value copyBase = segmentObj.segmentBase;
+    if (warpSpecialized) {
+      // Worker warps save their counters and return before finalization in
+      // the master partition. Preserve the inherited whole-buffer copy here;
+      // a master lane's private index cannot describe worker-written prefixes.
+      retainedWords = b.i32_val(bufferSizeInWords);
+      copyBase = b.i32_val(0);
+    }
+    Value shouldCopy = b.and_(b.icmp_eq(laneId, b.i32_val(0)),
+                              b.icmp_sge(segmentObj.segmentBase, b.i32_val(0)));
+    shouldCopy = b.and_(shouldCopy, b.icmp_ugt(retainedWords, b.i32_val(0)));
+    if (warpSpecialized)
+      shouldCopy = isFirstThread;
+    if (bytesPerEntry == 16 || bytesPerEntry == 32)
+      shouldCopy =
+          b.and_(shouldCopy, getProgramCollectionPredicate(mod, loc, rewriter));
 
+    Block *copyDispatch = rewriter.createBlock(op->getParentRegion(),
+                                               Region::iterator(thenBlock));
+    rewriter.setInsertionPointToEnd(ifBlock);
+    rewriter.create<cf::BranchOp>(loc, copyDispatch);
+    // Both the metadata writer and all remaining threads reach this block.
+    rewriter.setInsertionPointToEnd(prevBlock);
+    prevBlock->getTerminator()->setSuccessor(copyDispatch, 1);
+    rewriter.setInsertionPointToStart(copyDispatch);
     Block *writeBackBlock = rewriter.createBlock(
-        op->getParentRegion(), std::next(Region::iterator(ifBlock)), {i32_ty},
-        {loc});
+        op->getParentRegion(), Region::iterator(thenBlock), {i32_ty}, {loc});
+    rewriter.setInsertionPointToEnd(copyDispatch);
+    rewriter.create<cf::CondBranchOp>(loc, shouldCopy, writeBackBlock,
+                                      b.i32_val(0), thenBlock,
+                                      ArrayRef<Value>());
     rewriter.setInsertionPointToStart(writeBackBlock);
     BlockArgument idx = writeBackBlock->getArgument(0);
-    Value gmemWbTagOffset = b.add(wbBaseOffset, idx);
-    Value gmemWbCounterOffset = b.add(gmemWbTagOffset, b.i32_val(1));
-
-    Value bufTagOffset = idx;
-    Value bufCounterOffset = b.add(bufTagOffset, b.i32_val(1));
+    Value bufTagOffset = b.add(copyBase, idx);
+    Value gmemWbTagOffset = b.add(b.i32_val(metadataWordSize), bufTagOffset);
     auto memSpace = op.getSegment().getType().getMemorySpace();
-    copyWord(bufTagOffset, gmemWbTagOffset, memSpace);
-    copyWord(bufCounterOffset, gmemWbCounterOffset, memSpace);
-    Value pred = b.icmp_slt(idx, b.i32_val(upper));
+    for (int word = 0; word < wordsPerEntry; ++word)
+      copyWord(b.add(bufTagOffset, b.i32_val(word)),
+               b.add(gmemWbTagOffset, b.i32_val(word)), memSpace);
     Value updatedIdx = b.add(idx, b.i32_val(wordsPerEntry));
+    Value pred = b.icmp_ult(updatedIdx, retainedWords);
     rewriter.create<cf::CondBranchOp>(loc, pred, writeBackBlock, updatedIdx,
                                       thenBlock, ArrayRef<Value>());
-
-    rewriter.setInsertionPointToEnd(ifBlock);
-    rewriter.create<cf::BranchOp>(loc, writeBackBlock, initIdx);
 
     rewriter.eraseOp(op);
     return success();
@@ -265,6 +448,8 @@ struct SegmentAllocOpConversion
           defaultSegmentAlloc(b, curWarpId, selectIds, bufferSizeInBytes);
     }
 
+    segmentBase = b.select(getProgramCollectionPredicate(mod, loc, rewriter),
+                           segmentBase, b.i32_val(-1));
     Value buffer = adaptor.getBuffer();
     auto bufferBaseTy =
         mlir::cast<LLVM::LLVMStructType>(buffer.getType()).getBody()[0];
@@ -354,7 +539,7 @@ struct GlobalScratchAllocOpConversion
         "ttg.profile_scratch_memory_size");
     assert(allocSizeAttr);
 
-    Value linearId = getLinearId(loc, rewriter);
+    Value linearId = getProgramCollectionSlot(mod, loc, rewriter);
 
     auto allocSize = allocSizeAttr.getValue().getZExtValue();
     Value gmemOffset =
@@ -395,6 +580,9 @@ struct InitCtxOpConversion
     // is fine.
     Value threadId = getThreadId(rewriter, loc);
     Value isFirstThread = b.icmp_eq(threadId, b.i32_val(0));
+    if (mod->hasAttr("proton.timeline_storage_version"))
+      isFirstThread = b.and_(isFirstThread,
+                             getProgramCollectionPredicate(mod, loc, rewriter));
     const int circularHeaderWordSize = proton::gpu::getCircularHeaderSize() / 4;
 
     Block *prevBlock = op->getBlock();
@@ -461,8 +649,27 @@ struct RestoreCtxOpConversion
     Value warpIndexOffset = b.add(warpId, b.i32_val(circularHeaderWordSize));
     Value gmemWarpIndexPtr =
         b.gep(scratchPtrTy, i32_ty, scratchPtr, warpIndexOffset);
+    Block *selectedBlock = nullptr;
+    Block *continuation = nullptr;
+    if (mod->hasAttr("proton.timeline_storage_version")) {
+      // An unselected CTA aliases a compact slot but owns none of its memory.
+      // Initialize its private cursor without reading any global slot.
+      b.store(b.i32_val(0), segmentObj.indexPtr);
+      Value enabled = getProgramCollectionPredicate(mod, loc, rewriter);
+      Block *before = op->getBlock();
+      continuation = rewriter.splitBlock(before, op->getIterator());
+      selectedBlock = rewriter.createBlock(continuation);
+      rewriter.setInsertionPointToEnd(before);
+      rewriter.create<cf::CondBranchOp>(loc, enabled, selectedBlock,
+                                        continuation);
+      rewriter.setInsertionPointToStart(selectedBlock);
+    }
     Value index = b.load(i32_ty, gmemWarpIndexPtr);
     b.store(index, segmentObj.indexPtr);
+    if (selectedBlock) {
+      rewriter.create<cf::BranchOp>(loc, continuation);
+      rewriter.setInsertionPoint(op);
+    }
 
     rewriter.eraseOp(op);
     return success();
@@ -504,6 +711,9 @@ struct SaveCtxOpConversion
     Value warpId = b.udiv(threadId, warpSize);
     Value laneId = b.urem(threadId, warpSize);
     Value isWarpMaster = b.icmp_eq(laneId, b.i32_val(0));
+    if (mod->hasAttr("proton.timeline_storage_version"))
+      isWarpMaster = b.and_(isWarpMaster,
+                            getProgramCollectionPredicate(mod, loc, rewriter));
     const int circularHeaderWordSize = proton::gpu::getCircularHeaderSize() / 4;
 
     Block *prevBlock = op->getBlock();
@@ -565,6 +775,8 @@ void populateProtonGPUOpPatterns(LLVMTypeConverter &typeConverter,
                                  RewritePatternSet &patterns,
                                  const TargetInfoBase &targetInfo,
                                  PatternBenefit benefit) {
+  patterns.add<CensusStoreOpConversion>(typeConverter, benefit);
+  patterns.add<BoundaryAnchorOpConversion>(typeConverter, targetInfo, benefit);
   patterns.add<ReadCounterOpConversion>(typeConverter, targetInfo, benefit);
   patterns.add<FinalizeOpConversion>(typeConverter, targetInfo, benefit);
   patterns.add<SegmentAllocOpConversion>(typeConverter, targetInfo, benefit);

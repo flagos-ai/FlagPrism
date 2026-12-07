@@ -46,6 +46,16 @@ def import_rocprof_csv(path, counters):
                 metrics[f"hcu.hardware.{name}"] = int(
                     value) if value == value.to_integral_value() else float(
                         value)
+            hits = metrics.get("hcu.hardware.TCC_HIT_sum")
+            misses = metrics.get("hcu.hardware.TCC_MISS_sum")
+            if hits is not None and misses is not None:
+                # DTK's L2CacheHit is a ratio. These paired dispatch counts yield percent.
+                total = hits + misses
+                metrics[
+                    "hcu.l2_hit_percent"] = 100 * hits / total if total else None
+            for field in ("grd", "wgr", "lds", "arch_vgpr", "wave_size"):
+                if row.get(field, "").isdigit():
+                    metrics["hcu.dispatch." + field] = int(row[field])
             metrics["hcu.device_id_namespace"] = "rocprof_hsa_agent_index"
             associations.append({
                 "state": "collected",
@@ -156,6 +166,16 @@ def export_rocprof(name, csv_path, counters):
     return vendor
 
 
+def _rocprof_command(cli, counters, output, child):
+    config = output.with_suffix(".txt")
+    config.write_text("pmc: " + " ".join(counters) + "\n")
+    return [
+        str(cli), "-i",
+        str(config), "--timestamp", "on", "-o",
+        str(output), *child
+    ]
+
+
 def run_rocprof(name, target_args, counters=DEFAULT_COUNTERS, executable=None):
     if not target_args:
         raise ValueError("--rocprof requires a script or pytest target")
@@ -175,15 +195,11 @@ def run_rocprof(name, target_args, counters=DEFAULT_COUNTERS, executable=None):
     # A fresh CSV prevents a failed capture from importing stale results.
     with tempfile.TemporaryDirectory(prefix="flagtree-hcu-",
                                      dir=base.parent) as temp:
-        config = Path(temp) / "counters.txt"
-        config.write_text("pmc: " + " ".join(counters) + "\n")
         output = Path(temp) / "counters.csv"
-        command = [
-            str(cli), "-i",
-            str(config), "--timestamp", "on", "-o",
-            str(output), sys.executable, "-m", f"{__package__}.hcu", "--child",
-            *target_args
+        child = [
+            sys.executable, "-m", f"{__package__}.hcu", "--child", *target_args
         ]
+        command = _rocprof_command(cli, counters, output, child)
         status_path = Path(temp) / "child-status.json"
         child_env = {
             **os.environ, "FLAGPRISM_HCU_CHILD_STATUS": str(status_path)
@@ -207,6 +223,242 @@ def run_rocprof(name, target_args, counters=DEFAULT_COUNTERS, executable=None):
         saved = Path(str(base) + ".rocprof.csv")
         shutil.copyfile(output, saved)
         return export_rocprof(base, saved, counters)
+
+
+def _pmc_pass(counters, command, directory, env, device):
+    from ._counter_replay import run_tool
+    from ._device_metrics import metric
+    cli = shutil.which("rocprof") or "/opt/dtk/rocprofiler/bin/rocprof"
+    path = directory / "counters.csv"
+    isa = "SQ_INSTS_VALU_ADD_F32" in counters
+    if isa:
+        env = {
+            **env, "FLAGPRISM_REPLAY_MODULE": "hcu_isa",
+            "FLAGPRISM_REPLAY_PROBE": "snapshot",
+            "FLAGPRISM_REPLAY_REPORT": str(directory / "objects.json")
+        }
+    run_tool(_rocprof_command(cli, counters, path, command), directory, env)
+    groups = []
+    units = {
+        "L1CacheHit": "ratio",
+        "L2CacheHit": "ratio",
+        "VALUBusy": "%",
+        "SALUBusy": "%",
+        "MemUnitBusy": "%",
+        "FetchSize": "KB",
+        "WriteSize": "KB"
+    }
+    for row in import_rocprof_csv(path, counters):
+        event, values = row["runtime_event"], row["metrics"]
+        metrics = [
+            metric(name, values["hcu.hardware." + name],
+                   units.get(name, "count")) for name in counters
+        ]
+        if "TCC_HIT_sum" in counters:
+            for field, unit in [("grd", "work items"),
+                                ("wgr", "work items/group"), ("lds", "B"),
+                                ("arch_vgpr", "VGPRs"),
+                                ("wave_size", "lanes/wave")]:
+                if "hcu.dispatch." + field in values:
+                    metrics.append(
+                        metric(field, values["hcu.dispatch." + field], unit))
+        if "hcu.l2_hit_percent" in values:
+            metrics.append(
+                metric(
+                    "L2 hit rate", values["hcu.l2_hit_percent"], "%",
+                    "100 × TCC_HIT_sum / (TCC_HIT_sum + TCC_MISS_sum); null when no requests"
+                ))
+        groups.append(
+            dict(name=event["op_name"],
+                 source="DTK rocprof",
+                 scope="dispatch",
+                 dispatch=event["task_id"],
+                 hsa_agent=event["device_id"],
+                 queue=event["stream_id"],
+                 start_ns=event["start_time_ns"],
+                 end_ns=event["end_time_ns"],
+                 metrics=metrics))
+    notes = []
+    if isa:
+        from .hcu_isa import annotate
+        try:
+            with path.open() as stream:
+                notes = annotate(directory, csv.DictReader(stream), groups)
+        except (OSError, ValueError, KeyError,
+                subprocess.SubprocessError) as error:
+            notes.append(f"ISA attribution unavailable: {error}")
+        finally:
+            for image in directory.glob("*.hsaco"):
+                image.unlink()
+    return {"counter_groups": groups, "capture_notes": notes}
+
+
+def _hipprof(command, directory, env, device):
+    from ._counter_replay import run_tool
+    from ._device_metrics import metric
+    cli = shutil.which("hipprof") or "/opt/dtk/bin/hipprof"
+    run_tool([
+        cli, "--hip-trace", "--output-type", "0", "-o",
+        str(directory / "trace"), *command
+    ], directory, env)
+    groups = []
+    for event in json.loads(
+        (directory / "trace.json").read_text())["traceEvents"]:
+        kind, name = event.get("cat"), event.get("name", "")
+        if event.get("ph") != "X" or not (kind == "HIPOPS" or kind == "HIP"
+                                          and "Launch" in name):
+            continue
+        args = event["args"]
+        groups.append(
+            dict(name=name,
+                 source="DTK hipprof",
+                 scope="host_api" if kind == "HIP" else "kernel",
+                 pid=args["pid"],
+                 correlation=args["index"],
+                 device=args.get("devId"),
+                 start_ns=int(args["BeginNs"]),
+                 end_ns=int(args["EndNs"]),
+                 metrics=[metric("duration", int(args["DurationNs"]), "ns")]))
+    return {"counter_groups": groups}
+
+
+def foreground_metrics(source, values):
+    from ._device_metrics import metric
+    if source != "hcu_activity":
+        return None, ()
+    fields = {
+        "kernel_duration_ns": "ns",
+        "active_blocks_per_cu": "blocks/CU",
+        "threads_per_block": "threads/block",
+        "max_threads_per_cu": "threads/CU",
+        "registers_per_thread": "registers/thread",
+        "dynamic_shared_memory_bytes": "B",
+        "static_shared_memory_bytes": "B",
+        "local_memory_bytes_per_thread": "B/thread",
+        "theoretical_occupancy_pct": "%"
+    }
+    for axis in "xyz":
+        fields["grid_" + axis] = "blocks"
+        fields["block_" + axis] = "threads"
+    return "dispatch", [
+        metric(name, values["hcu." + name], unit)
+        for name, unit in fields.items() if "hcu." + name in values
+    ]
+
+
+def coverage_passes():
+    from functools import partial
+    # These sets fit a single DTK PMC pass. Keep their dispatch IDs pass-local.
+    sets = {
+        "l2": ("TCC_HIT_sum", "TCC_MISS_sum", "L2CacheHit"),
+        "dram": ("TCC_EA_RDREQ_DRAM_sum", "TCC_EA_WRREQ_DRAM_sum"),
+        "vector-add": ("SQ_INSTS_VALU_ADD_F32", "SQ_WAVES_EQ_64",
+                       "SQ_WAVES_LT_64", "SQ_WAVES"),
+        "l1-lds": ("L1CacheHit", "SQ_INSTS_LDS"),
+        "tcp": ("TCP_TOTAL_CACHE_ACCESSES_sum", ),
+        "alu": ("VALUBusy", "SALUBusy"),
+        "memory-unit": ("MemUnitBusy", ),
+        "fetch-size": ("FetchSize", ),
+        "write-size": ("WriteSize", )
+    }
+    return {
+        "hipprof": _hipprof,
+        **{
+            name: partial(_pmc_pass, values)
+            for name, values in sets.items()
+        }
+    }
+
+
+def observe_device(device):
+    import ctypes
+    from functools import lru_cache, partial
+    import torch
+    from ._device_metrics import driver_check, metric, observe, runtime_memory, triton_properties
+    cli = shutil.which("hy-smi") or "/opt/hyhal/bin/hy-smi"
+
+    @lru_cache(maxsize=1)
+    def bus(index):
+        lib = ctypes.CDLL("libamdhip64.so")
+        value = ctypes.create_string_buffer(32)
+        driver_check(lib.hipDeviceGetPCIBusId(value, len(value), index),
+                     "hipDeviceGetPCIBusId")
+        return value.value.decode().lower()
+
+    @lru_cache(maxsize=1)
+    def management(index):
+        output = subprocess.check_output([cli, "--showbus"],
+                                         text=True,
+                                         timeout=10)
+        for number, address in re.findall(
+                r"HCU\[(\d+)\].*?PCI Bus:\s*([\da-f:.]+)", output, re.I):
+            if address.lower() == bus(index):
+                return number
+        raise ValueError(f"hy-smi did not enumerate PCI {bus(index)}")
+
+    def caches(index):
+        from collections import Counter
+        address = bus(index)
+        domain, pci_bus, slot = address.split(":")
+        dev, fn = slot.split(".")
+        location = int(pci_bus, 16) << 8 | int(dev, 16) << 3 | int(fn, 16)
+
+        def fields(path):
+            return dict(
+                line.split(maxsplit=1)
+                for line in path.read_text().splitlines() if " " in line)
+
+        for node in Path("/sys/class/kfd/kfd/topology/nodes").glob("*"):
+            props = fields(node / "properties")
+            if int(props.get("location_id", "-1")) != location or int(
+                    props.get("domain", "-1")) != int(domain, 16):
+                continue
+            sizes = Counter()
+            for path in (node / "caches").glob("*/properties"):
+                entry = fields(path)
+                sizes[int(entry["level"]),
+                      int(entry["type"]),
+                      int(entry["size"])] += 1
+            return [
+                dict(name=f"L{level} cache (KFD type {kind})",
+                     source="KFD topology",
+                     scope="device_specification",
+                     pci=address,
+                     metrics=[
+                         metric("size per cache", size, "KiB"),
+                         metric("instances", count, "caches")
+                     ]) for (level, kind, size), count in sorted(sizes.items())
+            ]
+        raise ValueError(f"No KFD topology node matched PCI {address}")
+
+    def sample(index):
+        number = management(index)
+        output = subprocess.check_output([
+            cli, "-d", number, "--showcuutil", "--showwaveutil",
+            "--showhcuutil", "--showdfbw", "--bwdetail", "--count", "1"
+        ],
+                                         text=True,
+                                         timeout=10)
+        metrics = [
+            metric(k, float(v), "%") for k, v in re.findall(
+                r"(HCU|CU|wave) util in last second\s*:\s*([\d.]+)%", output)
+        ]
+        metrics.extend(
+            metric("DF " + k, float(v), "MB/s")
+            for k, v in re.findall(r"\b(R|W|R_W):\s*([\d.]+) MB/s", output))
+        if not metrics:
+            raise ValueError(
+                f"hy-smi returned no activity fields for HCU {number}")
+        return dict(name="HCU and Data Fabric",
+                    source="hy-smi",
+                    scope="device_sampling_window",
+                    pci=bus(index),
+                    metrics=metrics)
+
+    return observe(
+        torch.cuda, device,
+        [partial(runtime_memory, torch.cuda), triton_properties, caches],
+        sample)
 
 
 if __name__ == "__main__":

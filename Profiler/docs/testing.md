@@ -1,8 +1,6 @@
 # FlagTree Profiler 测试指南
 
-日常跨后端批量算子验收统一使用根目录 `test.py`，见 [统一测试说明](../../docs/TESTING.md)。以下保留组件专项测试和使用说明。
-
-本文保留 CANN 后端的专项测试说明；跨后端批量算子验收使用根目录统一入口。
+本文介绍昇腾 CANN 专项回归。跨后端的算子验收和 Detail 切换测试见[统一测试说明](../../docs/TESTING.md)。
 
 ## 环境准备
 
@@ -31,17 +29,13 @@ which msprof  # only required by legacy CANN/msprof tests
 
 ## 1. 默认 smoke 测试
 
-这是默认自动化测试，包含 CSV import 单元测试和真实 NPU direct-finalize 测试。
+在已安装工具和 CANN 的 Python 环境中，从 FlagPrism 根目录运行：
 
 ```bash
-python3 -m pytest -q third_party/FlagPrism/Profiler/test/test_cann_smoke.py -s
+python3 -m pytest -q Profiler/test/test_cann_smoke.py -s
 ```
 
-预期结果：
-
-```text
-12 passed
-```
+按 pytest 汇总检查通过、失败和跳过的用例。真机用例会检查 `msprof`、`torch_npu` 和 NPU 是否可用；缺少前提时由 pytest 标为跳过。
 
 这个测试验证：
 
@@ -50,12 +44,6 @@ python3 -m pytest -q third_party/FlagPrism/Profiler/test/test_cann_smoke.py -s
 - bandwidth 可以从 op summary byte counters 或 supplemental CSV 中获得。
 - 真实 Triton kernel 可以通过 `hook="triton"` 被 profile。
 - `finalize()` 后直接生成 `vendor.json`、`timeline.json`、`meta.json`。
-
-兼容旧路径的命令仍可收集同一组测试：
-
-```bash
-python3 -m pytest -q third_party/FlagPrism/Profiler/test/test_cann_smoke.py -s
-```
 
 ## 2. 统一算子验收
 
@@ -68,8 +56,8 @@ python3 test.py --stages profiler
 
 统一入口使用仓库内自带的 121 个轻量 Triton 算子，不依赖 FlagGems 或 Liger-Kernel。
 完整阶段顺序、失败补跑政策、参数及输出见 [统一测试说明](../../docs/TESTING.md)。
-CANN 的 CSV 导入、MSTX、bandwidth 和 direct-finalize 专项回归仍由 `test/test_cann_smoke.py` 保留；
-它的单算子子进程位于 `test/cann_smoke_workload.py`，不再依赖批量 runner。
+CANN 的 CSV 导入、MSTX、bandwidth 和 direct-finalize 专项回归仍由 `Profiler/test/test_cann_smoke.py` 保留；
+它的单算子子进程位于 `Profiler/test/cann_smoke_workload.py`，不再依赖批量 runner。
 
 ## 3. 最小 direct-finalize 手工测试
 

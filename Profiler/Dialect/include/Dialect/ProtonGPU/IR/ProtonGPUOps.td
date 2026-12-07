@@ -33,6 +33,14 @@ class PTG_Op<string mnemonic, list<Trait> traits = []> :
 // ProtonGPU Operations
 //===----------------------------------------------------------------------===//
 
+def PTG_CensusStoreOp : PTG_Op<"census_store", [
+    MemoryEffects<[MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>
+]> {
+  let summary = "Single-writer saturated source-site visit count in this program";
+  let arguments = (ins TT_Ptr:$scratchPtr, I32Attr:$scopeId);
+  let assemblyFormat = "$scratchPtr attr-dict `:` qualified(type($scratchPtr))";
+}
+
 def PTG_CircularStoreOp : PTG_Op<"circular_store", [
     MemoryEffects<[MemRead<DefaultResource>, MemWrite<DefaultResource>]>
 ]> {
@@ -47,7 +55,8 @@ def PTG_CircularStoreOp : PTG_Op<"circular_store", [
     PTG_SegmentType:$segment,
     AnyTypeOf<[I32, I64]>:$counter,
     UnitAttr:$isStart,
-    I32Attr:$scopeId
+    I32Attr:$scopeId,
+    Optional<TTG_MemDescType>:$association
   );
 
   let hasVerifier = 1;
@@ -55,6 +64,7 @@ def PTG_CircularStoreOp : PTG_Op<"circular_store", [
   let assemblyFormat = [{
     (`start` $isStart^):(`end`)? $segment `,` $counter attr-dict `:`
     qualified(type($segment)) `,` type($counter)
+    (`association` $association^ `:` qualified(type($association)))?
   }];
 }
 
@@ -68,14 +78,27 @@ def PTG_ReadCounterOp : PTG_Op<"read_counter", [
   }];
 
   let arguments = (ins
-    DefaultValuedAttr<MetricTypeAttr, "MetricType::CYCLE">:$metric
+    DefaultValuedAttr<MetricTypeAttr, "MetricType::CYCLE">:$metric,
+    Variadic<AnyType>:$dependencies
   );
 
   let results = (outs AnyTypeOf<[I32, I64]>:$counter);
 
   let assemblyFormat = [{
-    attr-dict `:` type($counter)
+    (`(` $dependencies^ `)` `:` type($dependencies))? attr-dict `:` type($counter)
   }];
+}
+
+// A compiler-level SSA identity, not a hardware synchronization instruction.
+// It carries the begin timestamp to the observed operation's actual operands.
+def PTG_BoundaryAnchorOp : PTG_Op<"boundary_anchor", [
+    AllTypesMatch<["input", "result"]>,
+    MemoryEffects<[MemRead<DefaultResource>, MemWrite<DefaultResource>]>
+]> {
+  let summary = "Forward a value with an explicit compiler timestamp dependency";
+  let arguments = (ins I64:$counter, AnyType:$input);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = "$counter `,` $input attr-dict `:` type($input)";
 }
 
 def PTG_FinalizeOp : PTG_Op<"finalize", [

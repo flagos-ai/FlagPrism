@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -106,7 +107,30 @@ def to_cpu(value, torch):
     return value
 
 
-def check_reports(stage, tool, base, launched, level=1):
+def check_store_tiles(tiles, expected):
+    import numpy as np
+
+    # Each program stores one contiguous tile. Only the final tile has masked lanes.
+    assert tiles, "Missing L2 store values"
+    width = next(iter(tiles.values())).size
+    assert width > 0
+    count = (expected.size + width - 1) // width
+    assert set(tiles) == set(range(count)), "Incomplete L2 store coverage"
+    ordered = [tiles[i] for i in range(count)]
+    assert all(t.shape == (width, ) and t.dtype == expected.dtype
+               for t in ordered)
+    np.testing.assert_array_equal(np.concatenate(ordered)[:expected.size],
+                                  expected,
+                                  err_msg="L2 stored output")
+
+
+def check_reports(stage,
+                  tool,
+                  base,
+                  launched,
+                  level=1,
+                  matrix_inputs=None,
+                  expected_store=None):
     if stage == "debugger":
         runs = tool.take_exported_runs()
         assert runs, "No exported debugger runs"
@@ -114,6 +138,7 @@ def check_reports(stage, tool, base, launched, level=1):
         full_value_records = 0
         summary_sources = set()
         captured = set()
+        verified_inputs = set()
         for run in runs:
             decoded = run["decoded"]
             assert decoded["header"][
@@ -133,6 +158,13 @@ def check_reports(stage, tool, base, launched, level=1):
                     full_records), "Incomplete L2 tensor export"
                 assert any(a["kind"] == "value"
                            for a in artifacts), "No L2 value tensors"
+                matrix_loads = {
+                    row["opId"]: row["statementResultName"]
+                    for row in run.get("debug_tracked_table", ())
+                    if matrix_inputs and row.get("mlirOpName") == "tt.load"
+                    and row.get("statementResultName") in matrix_inputs
+                }
+                store_tiles = {}
                 for artifact in artifacts:
                     tensor = np.load(artifact["path"], allow_pickle=False)
                     assert tensor.size > 0, "Empty L2 tensor"
@@ -140,6 +172,23 @@ def check_reports(stage, tool, base, launched, level=1):
                             ), "L2 tensor shape mismatch"
                     assert (tensor.nbytes == artifact["payload_length"]
                             ), "L2 tensor payload size mismatch"
+                    if (expected_store is not None
+                            and artifact["kind"] == "value"
+                            and artifact["source"] == "store_value"):
+                        instance = artifact["logical_instance_id"]
+                        assert instance not in store_tiles, "Duplicate L2 store tile"
+                        store_tiles[instance] = tensor
+                    name = matrix_loads.get(artifact["op_id"])
+                    if name is not None and artifact["kind"] == "value":
+                        instance = artifact["logical_instance_id"]
+                        expected_input = matrix_inputs[name][instance]
+                        np.testing.assert_array_equal(
+                            tensor.reshape(-1),
+                            expected_input,
+                            err_msg=f"L2 input {name}, instance {instance}")
+                        verified_inputs.add((name, instance))
+                if expected_store is not None:
+                    check_store_tiles(store_tiles, expected_store)
                 full_value_records += len(full_records)
             else:
                 assert any(r["record_kind"] in (
@@ -159,13 +208,21 @@ def check_reports(stage, tool, base, launched, level=1):
             captured.add(report["kernel_name"])
         missing = sorted(set(launched) - captured)
         assert not missing, f"Missing debugger captures for Triton kernels: {missing}"
-        return {
+        if matrix_inputs:
+            expected_inputs = {(name, instance)
+                               for name, tiles in matrix_inputs.items()
+                               for instance in range(len(tiles))}
+            assert verified_inputs == expected_inputs, "Missing L2 matrix input tiles"
+        details = {
             "debug_runs": len(runs),
             "dynamic_records": total,
             "captured_kernels": sorted(captured),
             "full_value_records": full_value_records,
             "summary_sources": sorted(summary_sources),
         }
+        if matrix_inputs:
+            details["verified_matrix_input_tiles"] = len(verified_inputs)
+        return details
     if stage == "profiler":
         roots = json.loads(base.with_suffix(".hatchet").read_text())
         matches = []
@@ -184,20 +241,70 @@ def check_reports(stage, tool, base, launched, level=1):
         assert isinstance(roots, list) and roots, "Empty profiler report"
         for root in roots:
             visit(root)
+        if not matches:
+            meta = base.with_suffix(".meta.json")
+            metadata = json.loads(meta.read_text()) if meta.exists() else {}
+            config = metadata.get("config", {})
+            if (metadata.get("backend") == "cann" and str(
+                    config.get("flagtree_ir_default_for_triton_hook",
+                               "false")).lower() == "true"):
+                vendor = json.loads(
+                    base.with_suffix(".vendor.json").read_text())
+                for row in vendor.get("associations", []):
+                    if row.get("source") != "flagtree_ir_kernel" or row.get(
+                            "state") != "collected":
+                        continue
+                    name = row.get("runtime_event", {}).get("op_name", "")
+                    metrics = row.get("metrics", {})
+                    start = metrics.get("start_cycle")
+                    end = metrics.get("end_cycle")
+                    if (any(kernel in name for kernel in launched)
+                            and isinstance(start, (int, float))
+                            and isinstance(end, (int, float))
+                            and math.isfinite(start) and math.isfinite(end)
+                            and end > start):
+                        matches.append({
+                            "name":
+                            name,
+                            "duration_cycles":
+                            end - start,
+                            "measurement":
+                            "device_counter_unscaled",
+                        })
         assert matches, "No measured device kernel matching actual Triton launches"
         missing = sorted({
             kernel
             for kernel in launched
             if not any(kernel in item["name"] for item in matches)
         })
-        assert not missing, f"Missing device timings for Triton kernels: {missing}"
+        assert not missing, f"Missing device captures for Triton kernels: {missing}"
         meta = base.with_suffix(".meta.json")
         if meta.exists():
-            config = json.loads(meta.read_text()).get("config", {})
+            metadata = json.loads(meta.read_text())
+            config = metadata.get("config", {})
             assert (
                 str(config.get("runtime_host_timing_fallback",
                                "false")).lower()
                 != "true"), "Host timing fallback is not a device measurement"
+            if metadata.get("backend") == "enflame":
+                vendor = json.loads(
+                    base.with_suffix(".vendor.json").read_text())
+                timed = [
+                    row["runtime_event"] for row in vendor["associations"]
+                    if row["source"] == "topspti_activity"
+                    and 0 < row["runtime_event"]["start_time_ns"] <
+                    row["runtime_event"]["end_time_ns"]
+                ]
+                for kernel in set(launched):
+                    device_ns = sum(event["end_time_ns"] -
+                                    event["start_time_ns"] for event in timed
+                                    if kernel in event["op_name"])
+                    assert device_ns, "Missing TOPSPTI device kernel timing"
+                    tree_ns = sum(item["time_ns"] for item in matches
+                                  if kernel in item["name"])
+                    assert tree_ns == device_ns, (
+                        f"TOPSPTI device time differs from Hatchet for {kernel}"
+                    )
         return {"profiled_kernels": matches}
     return {}
 
@@ -216,9 +323,11 @@ def worker(args):
         result["debug_level"] = args.level
     try:
         tool = None
-        if stage in ("debugger", "profiler"):
+        if stage in ("debugger", "profiler", "detail"):
             try:
-                tool = importlib.import_module(f"flagtree.{stage}")
+                tool = importlib.import_module(
+                    "flagtree.debugger" if stage ==
+                    "debugger" else "flagtree.profiler")
                 if stage == "debugger":
                     if not tool.is_available():
                         raise RuntimeError(
@@ -259,15 +368,6 @@ def worker(args):
         reference = cpu_namespace(case, torch)
         exec(compile(case["operation"], "<cpu-reference>", "exec"), reference)
         expected = to_cpu(reference["result"], torch)
-        namespace = cpu_namespace(case, torch)
-        # Preserve repeated tensor references within the input namespace.
-        moved = {}
-        for name, value in list(namespace.items()):
-            if isinstance(value, torch.Tensor):
-                if id(value) not in moved:
-                    moved[id(value)] = value.to(device)
-                namespace[name] = moved[id(value)]
-        namespace["device"] = device
         if stage == "debugger":
             tool.activate(
                 auto_collect=True,
@@ -280,7 +380,7 @@ def worker(args):
         result["operator_source"] = str(OPERATORS)
         result["launch_policy"] = "fixed_config_no_autotuning"
         base = args.result.parent / "profile"
-        session = None
+        capture_options = None
         if stage == "profiler":
             is_hcu = ".hcu." in type(triton.runtime.driver.active).__module__
             hip_profiler = "hcu" if is_hcu else "roctracer"
@@ -317,34 +417,83 @@ def worker(args):
                 opts["mode"] = (
                     f"runtime_base:runtime_host_timing_fallback=false:device_id={torch.device(device).index or 0}"
                 )
-            session = tool.start(str(base), **opts)
+            capture_options = opts
         launched = []
-        previous = triton.knobs.runtime.launch_enter_hook
+        original_hook = triton.knobs.runtime.launch_enter_hook
 
-        def observe(metadata):
-            launched.append(metadata.get()["name"])
-            if previous:
-                previous(metadata)
+        def run(capture_path, options):
+            namespace = cpu_namespace(case, torch)
+            # Each capture starts with fresh inputs and preserves tensor aliases.
+            moved = {}
+            for name, value in list(namespace.items()):
+                if isinstance(value, torch.Tensor):
+                    if id(value) not in moved:
+                        moved[id(value)] = value.to(device)
+                    namespace[name] = moved[id(value)]
+            namespace["device"] = device
+            session = tool.start(str(capture_path), **
+                                 options) if options is not None else None
+            if options is not None:
+                assert session is not None, "Profiler did not open a session"
+            capture_hook = triton.knobs.runtime.launch_enter_hook
 
-        triton.knobs.runtime.launch_enter_hook = observe
-        try:
-            namespace["result"] = operators.run(case, namespace)
-            interface.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook = previous
-            if session is not None:
-                tool.finalize(session)
-        assert (
-            launched
-        ), "No Triton launch: a native fallback or view-only op is not a pass"
-        torch.testing.assert_close(
-            to_cpu(namespace["result"], torch),
-            expected,
-            rtol=1e-3,
-            atol=1e-4,
-            equal_nan=True,
-        )
-        result.update(check_reports(stage, tool, base, launched, args.level))
+            def observe(metadata):
+                launched.append(metadata.get()["name"])
+
+            launched.clear()
+            capture_hook.add(observe)
+            try:
+                namespace["result"] = operators.run(case, namespace)
+                interface.synchronize()
+            finally:
+                capture_hook.remove(observe)
+                if session is not None:
+                    tool.finalize(session)
+            assert launched, "No Triton launch: native fallback or view-only op"
+            torch.testing.assert_close(to_cpu(namespace["result"], torch),
+                                       expected,
+                                       rtol=1e-3,
+                                       atol=1e-4,
+                                       equal_nan=True)
+
+        if stage == "detail":
+            from flagtree.profiler.flags import get_profiling_on
+
+            captures = []
+            for sequence, level in enumerate((1, 2, 1), start=1):
+                bundle = base.parent / f"detail-{sequence}-level-{level}"
+                run(
+                    bundle, {
+                        "backend": args.profiler_backend,
+                        "mode": tool.mode.Detail(level=level)
+                    })
+                assert not get_profiling_on(
+                ), "Profiler session remained active"
+                assert triton.knobs.runtime.launch_enter_hook is original_hook
+                captures.append(
+                    dict(level=level,
+                         bundle=str(bundle),
+                         records=check_detail_records(bundle, level),
+                         scopes=check_timeline_bundle(bundle,
+                                                      bundle / "views")))
+            run(base, None)
+            result["captures"] = captures
+        else:
+            run(base, capture_options)
+            matrix_inputs = None
+            if (stage == "debugger" and args.level == 2
+                    and torch.device(device).type == "npu"
+                    and case["kind"] == "matmul"):
+                matrix_inputs = {
+                    name: reference[key].reshape(-1, 256).numpy()
+                    for name, key in (("a", "x"), ("b", "y"))
+                }
+            expected_store = None
+            if stage == "debugger" and args.level == 2 and case["op"] == "add":
+                expected_store = expected.numpy()
+            result.update(
+                check_reports(stage, tool, base, launched, args.level,
+                              matrix_inputs, expected_store))
         result.update(status="PASS", launched_kernels=launched)
     except Exception as error:
         result.update(error=str(error), traceback=traceback.format_exc())
@@ -384,6 +533,141 @@ def git_revision(path):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def check_detail_records(bundle, level):
+    from flagtree.debugger.observation_plan import requested_record_fields
+    from flagtree.profiler.timeline_capture_store import load_capture
+
+    timeline = bundle / 'timeline'
+    index = json.loads((timeline / 'index.json').read_text())
+    assert index['captures'], 'No retained Detail captures'
+    summary = []
+    for entry in index['captures']:
+        capture = load_capture(timeline, entry['capture_file'])
+        owner = capture['owner']
+        assert owner['readback_integrity']['status'] == 'passed'
+        assert owner['submission_outcome'] == 'returned'
+        metadata = capture['metadata']
+        compiler = metadata['compiler_metadata']
+        plan = (metadata.get('automatic_plan', {}).get('event_plan')
+                or compiler.get('debug_observation_plan'))
+        if plan:
+            assert tuple(plan['record_contract']['requested_fields']) == (
+                requested_record_fields(level)), 'Wrong compiled Detail policy'
+        else:
+            assert compiler['flagprism_detail_level'] == level
+            assert compiler['debug_automatic_plan']
+        summary.append(
+            dict(invocation_id=entry['invocation_id'],
+                 binary_id=entry['binary_id'],
+                 plan_sha256=plan.get('plan_sha256') if plan else None,
+                 readback_bytes=owner['readback_integrity']
+                 ['actual_raw_bytes']))
+    return summary
+
+
+def check_timeline_bundle(bundle, output):
+    """Check the shared evidence of both exports from one retained capture."""
+    from flagtree.profiler.timeline_perfetto_dual import write_dual_view
+
+    write_dual_view(bundle, output)
+    scopes = json.loads((output / 'manifest.json').read_text())
+    assert scopes, 'Missing timeline scopes'
+    summary = []
+    for scope in scopes:
+        page = (output / scope['html']).read_text()
+        payload = re.search(
+            r'<script type="application/json" id="data">(.*?)</script>', page,
+            re.S)
+        assert payload, 'Missing embedded timeline'
+        capture, = json.loads(payload[1])['captures']
+        assert capture['id'] == scope['capture']
+        views = {}
+        for name, group in (('execution', 'observers'),
+                            ('pipeline', 'pipeline_observers')):
+            export = scope['files'][name]
+            contents = (output / export['path']).read_bytes()
+            assert hashlib.sha256(contents).hexdigest() == export['sha256']
+            rows = json.loads((output / export['audit']).read_text())
+            actual = {
+                row['event_id']:
+                (row['ts'], row['dur'], sorted(row['source_anchors']))
+                for row in rows
+            }
+            expected = {
+                event['id']:
+                (event['start'], event['end'] - event['start'],
+                 sorted({
+                     f"{link['file']}:{link['line']}:{link['column']}"
+                     for link in event['sources']
+                 }))
+                for track in capture[group]
+                for event in track['events']
+            }
+            assert len(actual) == len(rows) == export['events']
+            assert actual == expected and all(
+                duration >= 0 for _, duration, _ in actual.values())
+            views[name] = actual
+        assert views['execution']
+        assert all(views['pipeline'].get(key) == row
+                   for key, row in views['execution'].items())
+        stages = [
+            event for track in capture['pipeline_observers']
+            for event in track['events']
+            if event['semantic'] == 'pipeline_stage'
+        ]
+        assert len(stages) == scope['stage_count'] == len(
+            views['pipeline']) - len(views['execution'])
+        for stage in stages:
+            boundaries = stage['boundary_events']
+            assert boundaries and all(key in views['execution']
+                                      for key in boundaries)
+            start, duration, _ = views['pipeline'][stage['id']]
+            members = [views['execution'][key] for key in boundaries]
+            assert start == min(member_start for member_start, _, _ in members)
+            assert start + duration == max(
+                member_start + member_duration
+                for member_start, member_duration, _ in members)
+        summary.append(
+            dict(capture=scope['capture'],
+                 shared_events=len(views['execution']),
+                 source_events=sum(
+                     bool(row[2]) for row in views['execution'].values()),
+                 role_stages=len(stages)))
+    assert any(scope['source_events']
+               for scope in summary), 'No retained source anchors'
+    write_json(output / 'test-summary.json', {
+        'status': 'PASS',
+        'scopes': summary
+    })
+    return summary
+
+
+def check_metric_bundle(bundle):
+    """Check the user-facing export against its machine-readable counter records."""
+    report = json.loads((bundle / "report/report.json").read_text())
+    groups = json.loads((bundle / "ai/counters.json").read_text())
+    assert groups and len(groups) == len(
+        report["counter_groups"]), "Incomplete counter export"
+    passes = report["capture"]["external_counters"]["passes"]
+    for i, (group, rendered) in enumerate(zip(groups,
+                                              report["counter_groups"])):
+        assert group == dict(
+            rendered, id=f"counter-{i}"), "Report and AI counters differ"
+        assert group["scope"] and group["source"]
+        if "collection_pass" in group:
+            assert passes[group["collection_pass"]]["status"] == "available"
+        for metric in group["metrics"]:
+            assert metric["name"] and metric["unit"]
+            assert metric["value"] is None or math.isfinite(metric["value"])
+    for name, state in passes.items():
+        receipt = json.loads((bundle / "raw" / name / "pass.json").read_text())
+        assert receipt == state, f"Pass receipt differs for {name}"
+        if state["status"] == "collection_failed":
+            assert state.get(
+                "reason"), f"Missing collector failure reason for {name}"
+    print(f"{len(groups)} metric groups verified across {len(passes)} passes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -396,6 +680,15 @@ def main():
         default=1,
         help="Concurrent workers; --jobs > 1 requires --devices (default: 1)")
     parser.add_argument("--out", type=Path, default=ROOT / "test-results")
+    parser.add_argument(
+        "--metric-bundle",
+        type=Path,
+        help=
+        "Validate the standard report of an independent metric coverage run")
+    parser.add_argument(
+        "--timeline-bundle",
+        type=Path,
+        help="Validate paired exports of an existing Detail capture")
     parser.add_argument("--ops",
                         help="Comma-separated operator IDs; diagnostic subset")
     parser.add_argument(
@@ -407,7 +700,7 @@ def main():
     parser.add_argument(
         "--stages",
         nargs="+",
-        choices=("execute", "debugger", "profiler"),
+        choices=("execute", "debugger", "profiler", "detail"),
         default=["debugger", "profiler"],
     )
     parser.add_argument(
@@ -438,10 +731,17 @@ def main():
     parser.add_argument("--record-capacity", type=int, default=65536)
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--stage",
-                        choices=("execute", "debugger", "profiler"),
+                        choices=("execute", "debugger", "profiler", "detail"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.metric_bundle:
+        check_metric_bundle(args.metric_bundle)
+        return 0
+    if args.timeline_bundle:
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        check_timeline_bundle(args.timeline_bundle, args.out / stamp)
+        return 0
     args.stages = list(dict.fromkeys(args.stages))
     if args.worker:
         if args.level is None:
@@ -476,7 +776,9 @@ def main():
              for level in debug_levels] if stage == "debugger" else [stage])
     ]
     stage_tools = {
-        stage: "debugger" if stage.startswith("debugger_l") else stage
+        stage:
+        "debugger" if stage.startswith("debugger_l") else
+        ("profiler" if stage == "detail" else stage)
         for stage in args.stages
     }
     requested = ([s.strip() for s in args.ops.split(",")
@@ -586,6 +888,14 @@ def main():
         write_json(run / "cpu-cases.json", checks)
         print(dict(Counter(c["status"] for c in checks)))
         return int(any(c["status"] != "PASS" for c in checks))
+    # Isolated SDK launchers can preload extensions and choose package roots.
+    # Reuse that interpreter setup for both the probe and the actual case.
+    python_command = [sys.executable]
+    bootstrap = getattr(sys, "_flagprism_python_bootstrap", ())
+    if bootstrap:
+        python_command += [
+            *subprocess._args_from_interpreter_flags(), *bootstrap
+        ]
     unavailable_stages = {}
     for stage in args.stages:
         if stage == "execute":
@@ -593,10 +903,12 @@ def main():
         try:
             probe = subprocess.run(
                 [
-                    sys.executable,
+                    *python_command,
                     "-c",
-                    "import importlib.util; print(bool(importlib.util.find_spec('flagtree') and importlib.util.find_spec('flagtree."
-                    + stage_tools[stage] + "')))",
+                    "import importlib.util, sys; "
+                    "sys.exit(0 if importlib.util.find_spec('flagtree') and "
+                    "importlib.util.find_spec(sys.argv[1]) else 1)",
+                    "flagtree." + stage_tools[stage],
                 ],
                 capture_output=True,
                 text=True,
@@ -605,8 +917,9 @@ def main():
         except subprocess.TimeoutExpired:
             unavailable_stages[stage] = "Instrumentation preflight timed out"
             continue
-        if probe.returncode != 0 or probe.stdout.strip() != "True":
-            detail = (probe.stderr or probe.stdout).strip()
+        if probe.returncode != 0:
+            detail = (probe.stderr
+                      or probe.stdout).strip() or "module not found"
             unavailable_stages[stage] = (
                 f"flagtree.{stage_tools[stage]} preflight failed: {detail}")
     results = []
@@ -691,7 +1004,7 @@ def main():
             out.mkdir(parents=True)
             result_file = out / "result.json"
             cmd = [
-                sys.executable,
+                *python_command,
                 str(Path(__file__).resolve()),
                 "--worker",
                 str(case_file),

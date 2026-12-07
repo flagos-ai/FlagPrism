@@ -1,4 +1,5 @@
 #include "Profiler/Vendor/CannProfiler.h"
+#include "Profiler/Vendor/CannLaunchReceipt.h"
 
 #include "Data/Data.h"
 #include "Data/Metric.h"
@@ -6,22 +7,28 @@
 #include "Utility/String.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace proton {
@@ -236,6 +243,7 @@ AclProfApi &aclProfApi() {
 struct AclRuntimeApi {
   using FnInit = AclError (*)(const char *);
   using FnSetDevice = AclError (*)(int32_t);
+  using FnGetDevice = AclError (*)(int32_t *);
   using FnCreateStream = AclError (*)(void **);
   using FnSynchronizeStream = AclError (*)(void *);
   using FnDestroyStream = AclError (*)(void *);
@@ -243,6 +251,7 @@ struct AclRuntimeApi {
   void *lib{nullptr};
   FnInit init{nullptr};
   FnSetDevice setDevice{nullptr};
+  FnGetDevice getDevice{nullptr};
   FnCreateStream createStream{nullptr};
   FnSynchronizeStream synchronizeStream{nullptr};
   FnDestroyStream destroyStream{nullptr};
@@ -295,6 +304,7 @@ struct AclRuntimeApi {
         continue;
       }
       setDevice = reinterpret_cast<FnSetDevice>(dlsym(lib, "aclrtSetDevice"));
+      getDevice = reinterpret_cast<FnGetDevice>(dlsym(lib, "aclrtGetDevice"));
       createStream =
           reinterpret_cast<FnCreateStream>(dlsym(lib, "aclrtCreateStream"));
       destroyStream =
@@ -493,7 +503,7 @@ std::optional<double> parseDouble(const std::string &value) {
   try {
     size_t parsedChars = 0;
     auto parsed = std::stod(cleaned, &parsedChars);
-    if (parsedChars != cleaned.size()) {
+    if (parsedChars != cleaned.size() || !std::isfinite(parsed)) {
       return std::nullopt;
     }
     return parsed;
@@ -510,7 +520,7 @@ std::optional<uint64_t> parseU64(const std::string &value) {
   try {
     size_t parsedChars = 0;
     auto parsed = std::stoull(cleaned, &parsedChars);
-    if (parsedChars != cleaned.size()) {
+    if (cleaned.front() == '-' || parsedChars != cleaned.size()) {
       return std::nullopt;
     }
     return static_cast<uint64_t>(parsed);
@@ -835,19 +845,25 @@ bool isCandidateVendorCsvFileName(const std::string &fileName) {
 
 uint64_t parseTimeToNs(const std::string &rawValue,
                        const std::string &rawHeader) {
-  auto parsed = parseDouble(rawValue);
-  if (!parsed.has_value()) {
+  const auto cleaned = trim(rawValue);
+  try {
+    size_t consumed = 0;
+    const auto value = std::stold(cleaned, &consumed);
+    if (consumed != cleaned.size() || !std::isfinite(value) || value < 0)
+      return 0;
+    const auto header = toLower(rawHeader);
+    const long double factor =
+        header.find("ns") != std::string::npos
+            ? 1.0L
+            : (header.find("ms") != std::string::npos ? 1'000'000.0L
+                                                      : 1'000.0L);
+    const auto ns = value * factor;
+    if (ns > static_cast<long double>(std::numeric_limits<uint64_t>::max()))
+      return 0;
+    return static_cast<uint64_t>(std::round(ns));
+  } catch (...) {
     return 0;
   }
-  auto header = toLower(rawHeader);
-  if (header.find("ns") != std::string::npos) {
-    return static_cast<uint64_t>(parsed.value());
-  }
-  if (header.find("ms") != std::string::npos) {
-    return static_cast<uint64_t>(parsed.value() * 1'000'000.0);
-  }
-  // Default to microseconds for msprof/aclprof summary fields.
-  return static_cast<uint64_t>(parsed.value() * 1'000.0);
 }
 
 std::vector<std::filesystem::path>
@@ -1012,6 +1028,12 @@ void parseOpSummaryCsv(const std::filesystem::path &file,
     VendorMetricAssociation association;
     association.state = VendorMetricState::Collected;
     association.source = "aclprof_op_summary";
+    association.metrics["activity.kind"] = std::string("kernel");
+    association.metrics["activity.semantics"] =
+        std::string("native_device_task_lifecycle");
+    association.metrics["activity.clock_domain"] = std::string("cann_export");
+    association.metrics["activity.unknown_fields"] =
+        std::string("process_id,thread_id,context_id");
     association.runtimeEvent.opName = getCell(opNameIdx);
     association.runtimeEvent.streamId =
         parseU64(getCell(streamIdIdx)).value_or(0);
@@ -1099,10 +1121,12 @@ void parseTaskTimeCsv(const std::filesystem::path &file,
       findColumn(headers, {"correlationid", "correlation_id", "corrid"});
   const auto streamIdIdx = findColumn(headers, {"streamid"});
   const auto deviceIdIdx = findColumn(headers, {"deviceid", "device"});
-  const auto startIdx = findColumn(headers, {"taskstarttimeus", "starttimeus",
-                                             "taskstarttime", "starttime"});
-  const auto durationIdx = findColumn(
-      headers, {"taskdurationus", "durationus", "taskduration", "duration"});
+  const auto startIdx =
+      findColumn(headers, {"taskstarttimeus", "starttimeus", "taskstarttime",
+                           "starttime", "taskstartus"});
+  const auto durationIdx =
+      findColumn(headers, {"taskdurationus", "durationus", "taskduration",
+                           "duration", "tasktimeus"});
   if (!startIdx.has_value() || !durationIdx.has_value()) {
     return;
   }
@@ -1213,6 +1237,17 @@ bool populateRuntimeEventFromRow(const std::vector<std::string> &headers,
     event.opName =
         getAny({"name", "message", "rangename", "range", "eventname"});
   }
+  // Scope identity is emitted in the range payload, independent of kernel
+  // names.
+  const std::string scopePrefix = "flagprism.scope=";
+  if (event.opName.rfind(scopePrefix, 0) == 0) {
+    const auto end = event.opName.find(';');
+    event.scopeId =
+        parseU64(event.opName.substr(
+                     scopePrefix.size(),
+                     end == std::string::npos ? end : end - scopePrefix.size()))
+            .value_or(0);
+  }
   event.taskId = parseU64(getAny({"taskid"})).value_or(0);
   event.correlationId =
       parseU64(getAny({"correlationid", "correlation_id", "corrid"}))
@@ -1288,6 +1323,10 @@ void parseStructuredSupplementalCsv(
     association.state = VendorMetricState::Collected;
     association.source = sourceTag;
     association.note = "Supplemental msprof row (normalized).";
+    if (sourceTag == "msprof_mstx") {
+      association.metrics["activity.kind"] = std::string("runtime");
+      association.metrics["activity.clock_domain"] = std::string("cann_export");
+    }
     association.metrics["input_file"] = file.string();
     association.metrics["summary_row_index"] =
         static_cast<uint64_t>(parsedRows);
@@ -1340,311 +1379,206 @@ void parseStructuredSupplementalCsv(
   }
 }
 
-uint64_t absDiffU64(uint64_t lhs, uint64_t rhs) {
-  return lhs > rhs ? (lhs - rhs) : (rhs - lhs);
-}
-
-std::string canonicalKernelNameForCorrelation(const std::string &name) {
-  auto normalized = trim(name);
-  for (const auto &suffix : {" mix", " aiv", " aic"}) {
-    if (normalized.size() > std::strlen(suffix) &&
-        normalized.compare(normalized.size() - std::strlen(suffix),
-                           std::strlen(suffix), suffix) == 0) {
-      normalized.resize(normalized.size() - std::strlen(suffix));
-      break;
+// Import the SDK's native lifecycle and connection identities. Chrome trace
+// pid is a display-lane identifier, not an OS process id.
+void importNativeTrace(const std::filesystem::path &file,
+                       VendorProfileArtifact &artifact) {
+  using Json = nlohmann::json;
+  Json events;
+  try {
+    std::ifstream input(file);
+    input >> events;
+  } catch (const std::exception &error) {
+    artifact.degradeReasons.push_back("Cannot parse native CANN trace " +
+                                      file.string() + ": " + error.what());
+    return;
+  }
+  if (!events.is_array()) {
+    artifact.degradeReasons.push_back(
+        "CANN native trace must be an event array: " + file.string());
+    return;
+  }
+  std::optional<uint64_t> processId;
+  try {
+    std::ifstream input(file.parent_path().parent_path() / "host" /
+                        "info.json");
+    if (input) {
+      Json info;
+      input >> info;
+      if (info.contains("pid"))
+        processId =
+            parseU64(info["pid"].is_string() ? info["pid"].get<std::string>()
+                                             : info["pid"].dump());
+    }
+  } catch (...) {
+    artifact.degradeReasons.push_back(
+        "CANN host process identity unavailable for " + file.string());
+  }
+  const auto captureDomain =
+      "cann.sdk.connection:" +
+      file.parent_path().parent_path().filename().string();
+  std::map<uint64_t, uint64_t> devices;
+  for (const auto &row : events) {
+    if (!row.is_object() || row.value("name", "") != "process_labels")
+      continue;
+    const auto args = row.value("args", Json::object());
+    const auto label = args.value("labels", "");
+    if (label.rfind("NPU ", 0) == 0 && row.contains("pid") &&
+        row["pid"].is_number_unsigned()) {
+      if (auto device = parseU64(label.substr(4)))
+        devices[row["pid"].get<uint64_t>()] = *device;
     }
   }
-  return normalized;
-}
-
-bool sameKernelForCorrelation(const std::string &lhs, const std::string &rhs) {
-  if (lhs.empty() || rhs.empty()) {
-    return false;
+  auto stringValue = [](const Json &value) {
+    return value.is_string() ? value.get<std::string>() : value.dump();
+  };
+  for (const auto &row : events) {
+    if (!row.is_object() || row.value("ph", "") != "X" || !row.contains("ts") ||
+        !row.contains("dur"))
+      continue;
+    const auto args = row.value("args", Json::object());
+    const auto name = row.value("name", "");
+    const bool kernel = args.contains("Task Type");
+    const bool runtime =
+        args.contains("level") || name.rfind("flagprism.scope=", 0) == 0;
+    if (!kernel && !runtime)
+      continue;
+    VendorMetricAssociation observation;
+    observation.state = VendorMetricState::Collected;
+    observation.source = "msprof_native_trace";
+    auto &event = observation.runtimeEvent;
+    event.opName = name;
+    event.startTimeNs = parseTimeToNs(stringValue(row["ts"]), "us");
+    const auto duration = parseTimeToNs(stringValue(row["dur"]), "us");
+    if (duration > std::numeric_limits<uint64_t>::max() - event.startTimeNs)
+      continue;
+    event.endTimeNs = event.startTimeNs + duration;
+    std::string unknown = "context_id";
+    if (processId)
+      observation.metrics["activity.process_id"] = *processId;
+    else
+      unknown += ",process_id";
+    observation.metrics["activity.correlation_domain"] = captureDomain;
+    if (row.contains("pid") && row["pid"].is_number_unsigned()) {
+      const auto pid = row["pid"].get<uint64_t>();
+      observation.metrics["activity.trace_lane_id"] = pid;
+      auto device = devices.find(pid);
+      if (kernel && device != devices.end())
+        event.deviceId = device->second;
+      else
+        unknown += ",device_id";
+    } else {
+      unknown += ",device_id";
+    }
+    if (args.contains("Task Id"))
+      event.taskId = parseU64(stringValue(args["Task Id"])).value_or(0);
+    if (args.contains("Physic Stream Id"))
+      event.streamId =
+          parseU64(stringValue(args["Physic Stream Id"])).value_or(0);
+    else
+      unknown += ",stream_id";
+    if (args.contains("connection_id"))
+      event.correlationId =
+          parseU64(stringValue(args["connection_id"])).value_or(0);
+    if (args.contains("Thread Id"))
+      observation.metrics["activity.thread_id"] =
+          parseU64(stringValue(args["Thread Id"])).value_or(0);
+    else
+      unknown += ",thread_id";
+    if (name.rfind("flagprism.scope=", 0) == 0) {
+      const auto end = name.find(';');
+      event.scopeId =
+          parseU64(name.substr(16, end == std::string::npos ? end : end - 16))
+              .value_or(0);
+    }
+    observation.metrics["activity.kind"] =
+        std::string(kernel ? "kernel" : "runtime");
+    observation.metrics["activity.semantics"] = std::string(
+        kernel ? "native_device_task_lifecycle" : "native_runtime_activity");
+    observation.metrics["activity.clock_domain"] = std::string("cann_export");
+    observation.metrics["activity.unknown_fields"] = unknown;
+    observation.metrics["activity.association"] =
+        std::string(event.scopeId != 0 ? "explicit_scope" : "unassociated");
+    observation.metrics["input_file"] = file.string();
+    observation.metrics["raw_event_json"] = row.dump();
+    // Merge only a unique native task with its summary in the same SDK export.
+    // This preserves counters without duplicating timed kernel observations.
+    VendorMetricAssociation *summary = nullptr;
+    size_t candidates = 0;
+    if (kernel && event.taskId != 0) {
+      for (auto &association : artifact.associations) {
+        const auto &key = association.runtimeEvent;
+        auto input = association.metrics.find("input_file");
+        if (association.source != "aclprof_op_summary" ||
+            input == association.metrics.end() ||
+            !std::holds_alternative<std::string>(input->second))
+          continue;
+        if (std::filesystem::path(std::get<std::string>(input->second))
+                .parent_path() != file.parent_path())
+          continue;
+        if (key.taskId == event.taskId && key.streamId == event.streamId &&
+            key.deviceId == event.deviceId) {
+          summary = &association;
+          ++candidates;
+        }
+      }
+    }
+    if (candidates == 1) {
+      summary->runtimeEvent.correlationId = event.correlationId;
+      summary->metrics["raw_event_json"] = row.dump();
+      summary->metrics["native_trace_file"] = file.string();
+      summary->metrics["activity.association"] =
+          std::string("native_task_identity");
+      summary->metrics["activity.unknown_fields"] = unknown;
+      summary->metrics["activity.correlation_domain"] = captureDomain;
+      if (processId)
+        summary->metrics["activity.process_id"] = *processId;
+    } else {
+      artifact.associations.push_back(std::move(observation));
+    }
   }
-  return canonicalKernelNameForCorrelation(lhs) ==
-         canonicalKernelNameForCorrelation(rhs);
 }
 
+// Native timestamps and host steady_clock are different clock domains. Only
+// explicit correlation or device/stream/task identity can join their records.
 void correlateVendorToRuntimeEvents(
     VendorProfileArtifact &artifact,
     const std::vector<RuntimeTraceEventKey> &runtimeEvents) {
-  constexpr uint64_t kStrictMatchWindowNs = 5'000'000; // 5ms
-  constexpr uint64_t kFuzzyMatchWindowNs = 20'000'000; // 20ms
-  std::map<std::string, size_t> nextRuntimeEventByKernel;
-  std::map<std::string, size_t> nextLaunchRangeByKernel;
-
-  auto matchRuntimeEventByKernelOrder =
-      [&](const VendorMetricAssociation &association)
-      -> const RuntimeTraceEventKey * {
-    auto key =
-        canonicalKernelNameForCorrelation(association.runtimeEvent.opName);
-    if (key.empty()) {
-      return nullptr;
-    }
-    auto &nextIndex = nextRuntimeEventByKernel[key];
-    for (size_t index = nextIndex; index < runtimeEvents.size(); ++index) {
-      const auto &runtimeEvent = runtimeEvents[index];
-      if (!sameKernelForCorrelation(association.runtimeEvent.opName,
-                                    runtimeEvent.opName)) {
-        continue;
-      }
-      if (association.runtimeEvent.deviceId != 0 &&
-          runtimeEvent.deviceId != 0 &&
-          association.runtimeEvent.deviceId != runtimeEvent.deviceId) {
-        continue;
-      }
-      nextIndex = index + 1;
-      return &runtimeEvent;
-    }
-    return nullptr;
-  };
-
-  auto matchLaunchRangeByKernelOrder =
-      [&](const VendorMetricAssociation &association)
-      -> const VendorMetricAssociation * {
-    auto key =
-        canonicalKernelNameForCorrelation(association.runtimeEvent.opName);
-    if (key.empty()) {
-      return nullptr;
-    }
-    auto &nextIndex = nextLaunchRangeByKernel[key];
-    for (size_t index = nextIndex; index < artifact.associations.size();
-         ++index) {
-      const auto &launchRange = artifact.associations[index];
-      if (launchRange.source != "msprof_mstx" ||
-          launchRange.runtimeEvent.endTimeNs <=
-              launchRange.runtimeEvent.startTimeNs) {
-        continue;
-      }
-      if (!sameKernelForCorrelation(association.runtimeEvent.opName,
-                                    launchRange.runtimeEvent.opName)) {
-        continue;
-      }
-      if (association.runtimeEvent.deviceId != 0 &&
-          launchRange.runtimeEvent.deviceId != 0 &&
-          association.runtimeEvent.deviceId !=
-              launchRange.runtimeEvent.deviceId) {
-        continue;
-      }
-      auto startDiff = absDiffU64(association.runtimeEvent.startTimeNs,
-                                  launchRange.runtimeEvent.startTimeNs);
-      if (startDiff > kStrictMatchWindowNs) {
-        continue;
-      }
-      nextIndex = index + 1;
-      return &launchRange;
-    }
-    return nullptr;
-  };
-
   for (auto &association : artifact.associations) {
     if (association.source != "aclprof_op_summary" &&
-        association.source != "msprof_mstx") {
+        association.source != "msprof_mstx")
+      continue;
+    auto &event = association.runtimeEvent;
+    if (event.scopeId != 0) {
+      association.metrics["activity.association"] =
+          std::string("explicit_scope");
       continue;
     }
-    if (runtimeEvents.empty()) {
-      association.state = VendorMetricState::Collected;
-      association.note =
-          "Runtime base event imported directly from aclprof summary.";
-      continue;
-    }
-
-    if (association.source == "msprof_mstx") {
-      if (auto runtimeEvent = matchRuntimeEventByKernelOrder(association)) {
-        association.runtimeEvent.scopeId = runtimeEvent->scopeId;
-        association.runtimeEvent.opName = runtimeEvent->opName;
-        if (association.runtimeEvent.deviceId == 0) {
-          association.runtimeEvent.deviceId = runtimeEvent->deviceId;
-        }
-        if (association.runtimeEvent.streamId == 0) {
-          association.runtimeEvent.streamId = runtimeEvent->streamId;
-        }
-        association.metrics["runtime_scope_op_name"] = runtimeEvent->opName;
-        association.metrics["matched_runtime_scope_id"] =
-            static_cast<uint64_t>(runtimeEvent->scopeId);
-        association.state = VendorMetricState::Collected;
-        association.note = "Matched msprof range to Triton runtime scope by "
-                           "kernel launch order.";
-      }
-      continue;
-    }
-
-    if (association.runtimeEvent.scopeId != 0 &&
-        association.runtimeEvent.endTimeNs >
-            association.runtimeEvent.startTimeNs) {
-      if (association.note.empty()) {
-        association.note = "Scope mapped without host timing correlation; "
-                           "timing from aclprof summary.";
-      }
-      continue;
-    }
-
-    const RuntimeTraceEventKey *best = nullptr;
-    uint64_t bestScore = std::numeric_limits<uint64_t>::max();
-    std::string matchedTier = "";
-
-    auto selectBy = [&](auto &&predicate, uint64_t windowNs) {
-      best = nullptr;
-      bestScore = std::numeric_limits<uint64_t>::max();
-      for (const auto &runtimeEvent : runtimeEvents) {
-        if (!predicate(runtimeEvent)) {
-          continue;
-        }
-        auto startDiff = absDiffU64(association.runtimeEvent.startTimeNs,
-                                    runtimeEvent.startTimeNs);
-        auto endDiff = absDiffU64(association.runtimeEvent.endTimeNs,
-                                  runtimeEvent.endTimeNs);
-        if (startDiff > windowNs || endDiff > windowNs) {
-          continue;
-        }
-        auto score = startDiff + endDiff;
-        if (score < bestScore) {
-          bestScore = score;
-          best = &runtimeEvent;
-        }
-      }
-      return best != nullptr;
-    };
-
-    // Tier-1 strict matching: device_id + stream_id + op_name + timestamp.
-    auto assocCorrId = association.runtimeEvent.correlationId;
-    if (assocCorrId == 0) {
-      assocCorrId = parseMetricU64(association, "correlation_id").value_or(0);
-    }
-    auto assocTaskId = association.runtimeEvent.taskId;
-    if (assocTaskId == 0) {
-      assocTaskId = parseMetricU64(association, "task_id").value_or(0);
-    }
-
-    bool matched = false;
-    if (assocCorrId != 0) {
-      matched = selectBy(
-          [&](const RuntimeTraceEventKey &runtimeEvent) {
-            return runtimeEvent.correlationId != 0 &&
-                   runtimeEvent.correlationId == assocCorrId;
-          },
-          std::numeric_limits<uint64_t>::max());
-      if (matched) {
-        matchedTier = "correlation_id";
-      }
-    }
-
-    if (!matched && assocTaskId != 0) {
-      matched = selectBy(
-          [&](const RuntimeTraceEventKey &runtimeEvent) {
-            return runtimeEvent.taskId != 0 &&
-                   runtimeEvent.taskId == assocTaskId;
-          },
-          std::numeric_limits<uint64_t>::max());
-      if (matched) {
-        matchedTier = "task_id";
-      }
-    }
-
-    if (!matched) {
-      matched = selectBy(
-          [&](const RuntimeTraceEventKey &runtimeEvent) {
-            return sameKernelForCorrelation(association.runtimeEvent.opName,
-                                            runtimeEvent.opName) &&
-                   association.runtimeEvent.deviceId == runtimeEvent.deviceId &&
-                   association.runtimeEvent.streamId == runtimeEvent.streamId;
-          },
-          kStrictMatchWindowNs);
-      if (matched) {
-        matchedTier = "strict";
-      }
-    }
-
-    // Tier-2 relaxed matching: op_name + timestamp.
-    if (!matched) {
-      matched = selectBy(
-          [&](const RuntimeTraceEventKey &runtimeEvent) {
-            return sameKernelForCorrelation(association.runtimeEvent.opName,
-                                            runtimeEvent.opName);
-          },
-          kStrictMatchWindowNs);
-      if (matched) {
-        matchedTier = "op_name";
-      }
-    }
-
-    // Tier-3 fuzzy matching: timestamp only.
-    if (!matched) {
-      matched = selectBy([&](const RuntimeTraceEventKey &) { return true; },
-                         kFuzzyMatchWindowNs);
-      if (matched) {
-        matchedTier = "fuzzy";
-      }
-    }
-
-    if (!matched) {
-      if (const auto *bestLaunchRange =
-              matchLaunchRangeByKernelOrder(association)) {
-        association.runtimeEvent.scopeId =
-            bestLaunchRange->runtimeEvent.scopeId;
-        association.runtimeEvent.opName = bestLaunchRange->runtimeEvent.opName;
-        association.metrics["launch_range_op_name"] =
-            bestLaunchRange->runtimeEvent.opName;
-        association.metrics["merged_with_launch_range"] = std::string("true");
-        association.state = VendorMetricState::Collected;
-        association.note = "Matched CANN op_summary to msprof launch range by "
-                           "kernel launch order.";
+    const RuntimeTraceEventKey *unique = nullptr;
+    size_t candidates = 0;
+    for (const auto &runtime : runtimeEvents) {
+      const bool correlation = event.correlationId != 0 &&
+                               event.correlationId == runtime.correlationId;
+      const bool task = event.taskId != 0 && runtime.taskId == event.taskId &&
+                        event.deviceId == runtime.deviceId &&
+                        event.streamId == runtime.streamId;
+      if (!(correlation || task))
         continue;
-      }
-      association.state = VendorMetricState::Unmatched;
+      unique = &runtime;
+      ++candidates;
+    }
+    if (candidates == 1 && unique->scopeId != 0) {
+      event.scopeId = unique->scopeId;
+      association.metrics["activity.association"] =
+          std::string("native_identity");
       association.note =
-          "No runtime event matched by strict/fuzzy timestamp strategy";
-      continue;
-    }
-
-    auto vendorEvent = association.runtimeEvent;
-    if (vendorEvent.scopeId == 0) {
-      vendorEvent.scopeId = best->scopeId;
-    }
-    if (vendorEvent.opName.empty()) {
-      vendorEvent.opName = best->opName;
-    }
-    if (vendorEvent.deviceId == 0) {
-      vendorEvent.deviceId = best->deviceId;
-    }
-    if (vendorEvent.streamId == 0) {
-      vendorEvent.streamId = best->streamId;
-    }
-    if (vendorEvent.taskId == 0) {
-      vendorEvent.taskId = best->taskId;
-    }
-    if (vendorEvent.correlationId == 0) {
-      vendorEvent.correlationId = best->correlationId;
-    }
-    if (vendorEvent.endTimeNs <= vendorEvent.startTimeNs) {
-      vendorEvent.startTimeNs = best->startTimeNs;
-      vendorEvent.endTimeNs = best->endTimeNs;
-    }
-    association.runtimeEvent = std::move(vendorEvent);
-    if (association.runtimeEvent.taskId != 0) {
-      association.metrics["task_id"] = association.runtimeEvent.taskId;
-    }
-    if (association.runtimeEvent.correlationId != 0) {
-      association.metrics["correlation_id"] =
-          association.runtimeEvent.correlationId;
-    }
-    association.state = VendorMetricState::Collected;
-    if (matchedTier == "correlation_id") {
-      association.note = "Matched runtime scope by correlation_id; timing from "
-                         "aclprof summary.";
-    } else if (matchedTier == "task_id") {
-      association.note =
-          "Matched runtime scope by task_id; timing from aclprof summary.";
-    } else if (matchedTier == "fuzzy") {
-      association.note = "Fuzzy matched runtime scope by timestamp only; "
-                         "timing from aclprof summary.";
-    } else if (association.runtimeEvent.deviceId == 0 &&
-               association.runtimeEvent.streamId == 0) {
-      association.note = "Matched runtime scope by op_name/timestamp; timing "
-                         "from aclprof summary.";
+          "Unique native identity; original native timing retained.";
     } else {
-      association.note = "Matched runtime scope by device_id/stream_id/op_name "
-                         "and timestamp; timing from aclprof summary.";
+      association.metrics["activity.association"] =
+          std::string(candidates > 1 ? "ambiguous" : "unassociated");
+      association.note =
+          "Native observation retained without source attribution; "
+          "name/order and uncalibrated timestamps are not identities.";
     }
   }
 }
@@ -1660,6 +1594,17 @@ void addRuntimeBaseFallbackAssociations(
     association.runtimeEvent = event;
     association.state = VendorMetricState::Collected;
     association.source = "runtime_base_fallback";
+    association.metrics["activity.kind"] = std::string("runtime");
+    association.metrics["activity.semantics"] =
+        std::string("host_launch_scope");
+    association.metrics["activity.clock_domain"] =
+        std::string("host_steady_clock");
+#if defined(__linux__)
+    association.metrics["activity.process_id"] =
+        static_cast<uint64_t>(getpid());
+#endif
+    association.metrics["activity.unknown_fields"] =
+        std::string("device_id,stream_id,task_id,correlation_id");
     association.note =
         "aclprof summary unavailable; using runtime_base host-timing fallback.";
     association.metrics["runtime_base_source"] =
@@ -1682,6 +1627,10 @@ void addRuntimeBaseNativeAssociations(
     association.runtimeEvent = event;
     association.state = VendorMetricState::Collected;
     association.source = sourceTag;
+    association.metrics["activity.kind"] = std::string("kernel");
+    association.metrics["activity.semantics"] =
+        std::string("native_device_task_lifecycle");
+    association.metrics["activity.clock_domain"] = std::string("cann_export");
     association.note = note;
     association.metrics["runtime_base_source"] = sourceMetricTag;
     association.metrics["task_duration_us"] =
@@ -1811,6 +1760,123 @@ void exportMsprofCsv(const std::string &outputPath,
     }
   }
 }
+
+std::vector<std::string> snapshotSdkCaptureRoots(const std::string &outputPath,
+                                                 bool &complete) {
+  complete = true;
+  std::vector<std::string> roots;
+  std::error_code error;
+  auto root = std::filesystem::absolute(outputPath, error);
+  if (error) {
+    complete = false;
+    return roots;
+  }
+  if (!std::filesystem::exists(root, error)) {
+    complete = !error;
+    return roots;
+  }
+  std::filesystem::recursive_directory_iterator iterator(root, error);
+  if (error)
+    complete = false;
+  const std::filesystem::recursive_directory_iterator end;
+  while (iterator != end) {
+    std::error_code entryError;
+    if (iterator->is_directory(entryError) && !entryError &&
+        iterator->path().filename().string().find("PROF_") == 0) {
+      roots.push_back(iterator->path().lexically_normal().string());
+      iterator.disable_recursion_pending();
+    }
+    if (entryError)
+      complete = false;
+    iterator.increment(error);
+    if (error) {
+      complete = false;
+      error.clear();
+    }
+  }
+  std::sort(roots.begin(), roots.end());
+  return roots;
+}
+
+void sealSdkCaptureDirectory(uint64_t epoch, const std::string &outputPath,
+                             const std::vector<std::string> &before,
+                             uint32_t selectedDevice, bool beforeScanComplete) {
+  bool afterScanComplete;
+  const auto after = snapshotSdkCaptureRoots(outputPath, afterScanComplete);
+  std::vector<std::string> created;
+  std::set_difference(after.begin(), after.end(), before.begin(), before.end(),
+                      std::back_inserter(created));
+  nlohmann::json evidence = {
+      {"kind", "owned_native_sdk_directory_lifetime_v1"},
+      {"owned_output_root", std::filesystem::absolute(outputPath).string()},
+      {"capture_epoch", epoch},
+      {"existing_at_sdk_start", before},
+      {"before_scan_complete", beforeScanComplete},
+      {"after_scan_complete", afterScanComplete},
+      {"observed_after_sdk_close", after},
+      {"new_capture_paths", created},
+      {"selected_device_id", selectedDevice}};
+  if (!beforeScanComplete || !afterScanComplete) {
+    sealCannLaunchReceiptCapture(epoch, "", "capture_directory_scan_incomplete",
+                                 evidence.dump());
+    return;
+  }
+  if (created.size() != 1) {
+    sealCannLaunchReceiptCapture(epoch, "", "missing_or_ambiguous_capture",
+                                 evidence.dump());
+    return;
+  }
+  try {
+    const auto capture = std::filesystem::path(created[0]);
+    const auto hostPath = capture / "host" / "info.json";
+    const auto devicePath = capture /
+                            ("device_" + std::to_string(selectedDevice)) /
+                            ("info.json." + std::to_string(selectedDevice));
+    nlohmann::json hostInfo, deviceInfo;
+    std::ifstream hostInput(hostPath), deviceInput(devicePath);
+    if (!hostInput || !deviceInput) {
+      sealCannLaunchReceiptCapture(epoch, "", "capture_metadata_missing",
+                                   evidence.dump());
+      return;
+    }
+    hostInput >> hostInfo;
+    deviceInput >> deviceInfo;
+    std::optional<uint64_t> process;
+    if (hostInfo.contains("pid")) {
+      const auto &value = hostInfo["pid"];
+      if (value.is_number_unsigned())
+        process = value.get<uint64_t>();
+      else if (value.is_number_integer() && value.get<int64_t>() >= 0)
+        process = static_cast<uint64_t>(value.get<int64_t>());
+      else if (value.is_string())
+        process = parseU64(value.get<std::string>());
+    }
+    size_t deviceMatches = 0;
+    for (const auto &device :
+         deviceInfo.value("DeviceInfo", nlohmann::json::array()))
+      if (device.is_object() && device.contains("id") &&
+          device["id"].is_number_integer() &&
+          device["id"].get<int64_t>() == selectedDevice)
+        ++deviceMatches;
+    evidence["host_info_path"] = hostPath.string();
+    evidence["device_info_path"] = devicePath.string();
+    evidence["host_info_snapshot"] = hostInfo;
+    evidence["device_info_snapshot"] = deviceInfo;
+    evidence["collector_process_id"] = static_cast<uint64_t>(getpid());
+    if (!process || *process != static_cast<uint64_t>(getpid()) ||
+        deviceMatches != 1) {
+      sealCannLaunchReceiptCapture(epoch, "", "capture_identity_mismatch",
+                                   evidence.dump());
+      return;
+    }
+    sealCannLaunchReceiptCapture(epoch, created[0], "sealed_unique_sdk_capture",
+                                 evidence.dump());
+  } catch (const std::exception &error) {
+    evidence["metadata_error"] = error.what();
+    sealCannLaunchReceiptCapture(epoch, "", "capture_metadata_invalid",
+                                 evidence.dump());
+  }
+}
 #endif
 
 } // namespace
@@ -1837,6 +1903,8 @@ void CannProfiler::startOp(const Scope &scope) {
 
 #if defined(__linux__)
   if (enableMstx) {
+    const auto message =
+        "flagprism.scope=" + std::to_string(scope.scopeId) + ";" + scope.name;
     auto &api = mstxApi();
     if (!api.rangeStartA || !api.rangeEnd) {
       std::lock_guard<std::mutex> lock(mutex);
@@ -1845,11 +1913,10 @@ void CannProfiler::startOp(const Scope &scope) {
           "mstx APIs are unavailable; range annotations are disabled.");
     } else {
       if (domain && api.domainRangeStartA && api.domainRangeEnd) {
-        range.rangeId =
-            api.domainRangeStartA(domain, scope.name.c_str(), stream);
+        range.rangeId = api.domainRangeStartA(domain, message.c_str(), stream);
         range.mstxDomainRange = true;
       } else {
-        range.rangeId = api.rangeStartA(scope.name.c_str(), stream);
+        range.rangeId = api.rangeStartA(message.c_str(), stream);
         range.mstxDomainRange = false;
       }
       if (range.rangeId != 0) {
@@ -2001,6 +2068,8 @@ void CannProfiler::doStart() {
     return;
   }
 
+  launchReceiptSdkRootsBefore =
+      snapshotSdkCaptureRoots(outputPath, launchReceiptSdkRootScanComplete);
   auto initRet = api.init(outputPath.c_str(), outputPath.size());
   if (initRet != 0) {
     runtimeDegradeReasons.push_back("aclprofInit failed with error code " +
@@ -2044,6 +2113,39 @@ void CannProfiler::doStart() {
   }
 
   aclprofActive = true;
+  auto rollbackStartedSdk = [&](void *config) {
+    (void)api.stop(reinterpret_cast<const AclProfConfig *>(config));
+    (void)api.destroyConfig(reinterpret_cast<const AclProfConfig *>(config));
+    (void)api.finalize();
+    aclprofConfig = nullptr;
+    aclprofActive = false;
+    launchReceiptCaptureEpoch = 0;
+    auto &mstx = mstxApi();
+    if (mstxDomain && mstx.domainDestroy)
+      mstx.domainDestroy(mstxDomain);
+    mstxDomain = nullptr;
+    if (mstxStreamOwned && mstxStream) {
+      auto &runtime = aclRuntimeApi();
+      if (runtime.loaded && runtime.destroyStream)
+        (void)runtime.destroyStream(mstxStream);
+    }
+    mstxStream = nullptr;
+    mstxStreamOwned = false;
+    mstxActive = false;
+  };
+  std::unique_ptr<void, decltype(rollbackStartedSdk)> rollback(
+      aclprofConfig, rollbackStartedSdk);
+  launchReceiptCaptureEpoch =
+      beginCannLaunchReceiptCapture(deviceId, outputPath);
+  if (!launchReceiptCaptureEpoch) {
+    appendUniqueReason(
+        runtimeDegradeReasons,
+        "SDK started but launch receipt epoch initialization failed: "
+        "bounded registry exhausted or epoch counter overflowed.");
+    throw std::runtime_error("CANN launch receipt epoch initialization failed; "
+                             "SDK startup rolled back");
+  }
+  rollback.release();
 #else
   if (msproftxEnabled) {
     runtimeDegradeReasons.push_back(
@@ -2061,6 +2163,12 @@ void CannProfiler::doStart() {
 void CannProfiler::doFlush() {}
 
 void CannProfiler::doStop() {
+  const auto receiptEpoch = launchReceiptCaptureEpoch;
+  if (launchReceiptCaptureEpoch) {
+    endCannLaunchReceiptCapture(launchReceiptCaptureEpoch,
+                                "SDK collector closed");
+    launchReceiptCaptureEpoch = 0;
+  }
   std::unordered_map<size_t, MsProfTxRange> ranges;
   void *domain = nullptr;
   void *stream = nullptr;
@@ -2155,6 +2263,10 @@ void CannProfiler::doStop() {
     if (autoExport) {
       exportMsprofCsv(exportPath, localReasons);
     }
+    if (receiptEpoch)
+      sealSdkCaptureDirectory(receiptEpoch, exportPath,
+                              launchReceiptSdkRootsBefore, deviceId,
+                              launchReceiptSdkRootScanComplete);
   }
 #endif
 
@@ -2183,6 +2295,7 @@ void CannProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
   mstxDomainName = getEnvOrDefault("FLAGTREE_PROFILER_CANN_MSTX_DOMAIN",
                                    "flagtree_profiler");
 
+  bool explicitDeviceId = false;
   bool wantsAicore = false;
   bool wantsBandwidth = false;
   bool msproftxExplicitlyConfigured = false;
@@ -2211,9 +2324,12 @@ void CannProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
     auto key = toLower(trim(token.substr(0, eqPos)));
     auto value = trim(token.substr(eqPos + 1));
     if (key == "device_id") {
-      if (auto parsed = parseU64(value); parsed.has_value()) {
-        deviceId = static_cast<uint32_t>(parsed.value());
-      }
+      explicitDeviceId = true;
+      auto parsed = parseU64(value);
+      if (!parsed || *parsed > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument(
+            "CANN device_id must be a nonnegative uint32 value");
+      deviceId = static_cast<uint32_t>(*parsed);
     } else if (key == "output_path" || key == "aclprof_output_path") {
       outputPath = value;
     } else if (key == "aclprof_set_config_mem_freq_hz") {
@@ -2246,6 +2362,17 @@ void CannProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
     }
   }
 
+#if defined(__linux__)
+  // Select the current runtime device only at session start. Applications that
+  // change devices after start must supply device_id explicitly.
+  if (!explicitDeviceId) {
+    auto &runtime = aclRuntimeApi();
+    int32_t currentDevice = -1;
+    if (runtime.load() && runtime.getDevice &&
+        runtime.getDevice(&currentDevice) == 0 && currentDevice >= 0)
+      deviceId = static_cast<uint32_t>(currentDevice);
+  }
+#endif
   if (wantsAicore || wantsBandwidth) {
     aclprofDataTypeConfig |= kAclProfAicoreMetrics;
     if (!msproftxExplicitlyConfigured) {
@@ -2327,6 +2454,24 @@ CannProfiler::importMsprofOutput(const SessionProfileMetadata &metadata,
     }
   }
 
+  std::set<std::filesystem::path> traceDirectories;
+  for (const auto &csv : csvFiles)
+    traceDirectories.insert(csv.parent_path());
+  for (const auto &directory : traceDirectories) {
+    std::error_code error;
+    for (const auto &entry :
+         std::filesystem::directory_iterator(directory, error)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_regular_file() && name.rfind("msprof_", 0) == 0 &&
+          name.size() > 7 &&
+          std::isdigit(static_cast<unsigned char>(name[7])) &&
+          entry.path().extension() == ".json") {
+        artifact.rawInputs.push_back(entry.path().string());
+        importNativeTrace(entry.path(), artifact);
+      }
+    }
+  }
+
   if (metricEnabled(plan.enabledVendorMetrics, "bandwidth")) {
     bool hasBandwidth = false;
     for (const auto &association : artifact.associations) {
@@ -2377,8 +2522,9 @@ CannProfiler::importMsprofOutput(const SessionProfileMetadata &metadata,
       correlateVendorToRuntimeEvents(artifact, nativeRuntimeEvents);
     } else if (!hostRuntimeEvents.empty()) {
       artifact.degradeReasons.push_back(
-          "task_time runtime events unavailable; using host runtime events for "
-          "op_summary correlation (runtime_host_timing_fallback=true).");
+          "task_time runtime events unavailable; native source attribution "
+          "requires "
+          "explicit scope/correlation; host timestamps are never matched.");
       correlateVendorToRuntimeEvents(artifact, hostRuntimeEvents);
     } else {
       const std::vector<RuntimeTraceEventKey> emptyRuntimeEvents{};
@@ -2397,9 +2543,292 @@ CannProfiler::importMsprofOutput(const SessionProfileMetadata &metadata,
     artifact.degradeReasons.push_back(
         "No runtime_base events could be imported from aclprof exports.");
   }
+  // Host launch scopes remain source-control observations even when device
+  // tasks exist. They do not inherit device-task timing or engine semantics.
+  if (!hostRuntimeEvents.empty() && opSummaryAssociationCount > 0)
+    addRuntimeBaseFallbackAssociations(artifact, hostRuntimeEvents);
   addAssociationQualityReasons(artifact);
 
   return artifact;
+}
+
+namespace {
+
+struct ReceiptCaptureState;
+struct ReceiptContext {
+  std::atomic<uint64_t> references{1};
+  CannLaunchReceiptSinkV1 sink;
+  std::weak_ptr<ReceiptCaptureState> capture;
+  std::mutex mutex;
+  CannLaunchWorkerRecordV1 worker;
+  uint64_t publishCount{0};
+  bool lateCallback{false};
+  bool cancelled{false};
+  uint32_t cancellationCode{0};
+  std::string cancellationReason;
+  bool malformed{false};
+  bool drainedAfterClose{false};
+};
+
+void retainReceipt(void *opaque) noexcept {
+  static_cast<ReceiptContext *>(opaque)->references.fetch_add(
+      1, std::memory_order_relaxed);
+}
+
+void releaseReceipt(void *opaque) noexcept {
+  auto *context = static_cast<ReceiptContext *>(opaque);
+  if (context->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    delete context;
+}
+
+struct ReceiptCaptureState {
+  uint64_t epoch{0};
+  uint32_t selectedDevice{0};
+  std::string outputPath;
+  std::string sdkCapturePath;
+  std::string sdkCaptureBindingStatus{"unsealed"};
+  std::string sdkCaptureBindingEvidence;
+  std::atomic<bool> active{true};
+  std::mutex acceptance;
+  std::vector<ReceiptContext *> contexts;
+  ~ReceiptCaptureState() {
+    for (auto *context : contexts)
+      releaseReceipt(context);
+  }
+};
+
+struct ReceiptRegistry {
+  std::mutex mutex;
+  uint64_t nextEpoch{1};
+  uint64_t nextToken{1};
+  std::shared_ptr<ReceiptCaptureState> current;
+  std::vector<std::shared_ptr<ReceiptCaptureState>> captures;
+};
+
+ReceiptRegistry &receiptRegistry() {
+  static ReceiptRegistry registry;
+  return registry;
+}
+
+void cancelReceipt(void *opaque, uint32_t reasonCode) noexcept {
+  auto *context = static_cast<ReceiptContext *>(opaque);
+  std::lock_guard<std::mutex> lock(context->mutex);
+  context->cancelled = true;
+  context->cancellationCode = reasonCode;
+}
+
+void publishReceipt(void *opaque,
+                    const CannLaunchWorkerRecordV1 *worker) noexcept {
+  auto *context = static_cast<ReceiptContext *>(opaque);
+  auto capture = context->capture.lock();
+  std::unique_lock<std::mutex> acceptance;
+  if (capture)
+    acceptance = std::unique_lock<std::mutex>(capture->acceptance);
+  std::lock_guard<std::mutex> lock(context->mutex);
+  // A retained worker may outlive its capsule/SDK collector. It can record a
+  // late audit flag, but must never overwrite a closed epoch's payload.
+  if (!capture || !capture->active.load(std::memory_order_acquire)) {
+    context->lateCallback = true;
+    return;
+  }
+  ++context->publishCount;
+  if (!worker || worker->abiVersion != kCannLaunchReceiptAbiVersion ||
+      worker->structSize != sizeof(CannLaunchWorkerRecordV1)) {
+    context->malformed = true;
+    return;
+  }
+  if (context->cancelled || context->publishCount != 1)
+    return;
+  context->worker = *worker;
+}
+
+void closeReceiptCapture(const std::shared_ptr<ReceiptCaptureState> &capture,
+                         const std::string &reason) {
+  std::lock_guard<std::mutex> acceptance(capture->acceptance);
+  capture->active.store(false, std::memory_order_release);
+  for (auto *context : capture->contexts) {
+    std::lock_guard<std::mutex> lock(context->mutex);
+    if (!context->publishCount) {
+      context->cancelled = true;
+      context->cancellationReason = reason;
+    }
+  }
+}
+
+} // namespace
+
+uint64_t beginCannLaunchReceiptCapture(uint32_t selectedDevice,
+                                       const std::string &outputPath) {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  if (registry.current && registry.current->active.load())
+    closeReceiptCapture(registry.current, "SDK collector replaced");
+  registry.current.reset();
+  registry.captures.erase(
+      std::remove_if(registry.captures.begin(), registry.captures.end(),
+                     [](const auto &capture) {
+                       if (capture->active.load())
+                         return false;
+                       return std::all_of(
+                           capture->contexts.begin(), capture->contexts.end(),
+                           [](auto *context) {
+                             return context->drainedAfterClose &&
+                                    context->references.load() == 1;
+                           });
+                     }),
+      registry.captures.end());
+  if (registry.captures.size() >= 4096 || !registry.nextEpoch)
+    return 0;
+  auto capture = std::make_shared<ReceiptCaptureState>();
+  capture->epoch = registry.nextEpoch++;
+  capture->selectedDevice = selectedDevice;
+  capture->outputPath = outputPath;
+  registry.captures.push_back(capture);
+  registry.current = capture;
+  return capture->epoch;
+}
+
+void endCannLaunchReceiptCapture(uint64_t captureEpoch,
+                                 const std::string &reason) {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  for (const auto &capture : registry.captures)
+    if (capture->epoch == captureEpoch)
+      closeReceiptCapture(capture, reason);
+}
+
+void sealCannLaunchReceiptCapture(uint64_t captureEpoch,
+                                  const std::string &sdkCapturePath,
+                                  const std::string &bindingStatus,
+                                  const std::string &bindingEvidence) {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  for (const auto &capture : registry.captures) {
+    if (capture->epoch != captureEpoch)
+      continue;
+    if (capture->active.load())
+      return;
+    if (capture->sdkCaptureBindingStatus != "unsealed")
+      return;
+    capture->sdkCapturePath = sdkCapturePath;
+    capture->sdkCaptureBindingStatus = bindingStatus;
+    capture->sdkCaptureBindingEvidence = bindingEvidence;
+  }
+}
+
+CannLaunchReceiptSinkV1 *createCannLaunchReceiptSink(uint64_t scopeId,
+                                                     uint64_t sessionId) {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto capture = registry.current;
+  if (!capture || !capture->active.load() ||
+      capture->contexts.size() >= (1u << 20) || !registry.nextToken)
+    return nullptr;
+  auto *context = new ReceiptContext();
+  context->capture = capture;
+  auto &sink = context->sink;
+  sink.structSize = sizeof(CannLaunchReceiptSinkV1);
+  sink.context = context;
+  sink.retain = retainReceipt;
+  sink.release = releaseReceipt;
+  sink.publish = publishReceipt;
+  sink.cancel = cancelReceipt;
+  sink.tokenId = registry.nextToken++;
+  sink.scopeId = scopeId;
+  sink.sessionId = sessionId;
+  sink.captureEpoch = capture->epoch;
+  try {
+    capture->contexts.push_back(context);
+  } catch (...) {
+    releaseReceipt(context);
+    throw;
+  }
+  retainReceipt(context); // Transfer this additional owning ref to the capsule.
+  return &sink;
+}
+
+bool cannLaunchReceiptCaptureActive() noexcept {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  return registry.current && registry.current->active.load();
+}
+
+void cancelCannLaunchReceiptSink(CannLaunchReceiptSinkV1 *sink,
+                                 const std::string &reason) {
+  if (!sink || sink->abiVersion != kCannLaunchReceiptAbiVersion ||
+      sink->structSize != sizeof(CannLaunchReceiptSinkV1) || !sink->context)
+    return;
+  auto *context = static_cast<ReceiptContext *>(sink->context);
+  std::lock_guard<std::mutex> lock(context->mutex);
+  context->cancelled = true;
+  context->cancellationReason = reason;
+}
+
+std::vector<CannLaunchReceipt> drainCannLaunchReceipts(uint64_t sessionId) {
+  auto &registry = receiptRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  std::vector<CannLaunchReceipt> receipts;
+  for (const auto &capture : registry.captures) {
+    for (auto *context : capture->contexts) {
+      if (context->sink.sessionId != sessionId)
+        continue;
+      std::lock_guard<std::mutex> contextLock(context->mutex);
+      CannLaunchReceipt receipt;
+      receipt.tokenId = context->sink.tokenId;
+      receipt.scopeId = context->sink.scopeId;
+      receipt.sessionId = context->sink.sessionId;
+      receipt.captureEpoch = context->sink.captureEpoch;
+      receipt.collectorOutputPath = capture->outputPath;
+      receipt.sdkCapturePath = capture->sdkCapturePath;
+      receipt.sdkCaptureBindingStatus = capture->sdkCaptureBindingStatus;
+      receipt.sdkCaptureBindingEvidence = capture->sdkCaptureBindingEvidence;
+      receipt.worker = context->worker;
+      receipt.publishCount = context->publishCount;
+      receipt.lateCallback = context->lateCallback;
+      if (context->lateCallback) {
+        receipt.status = "late_callback";
+        receipt.reason = "worker callback arrived after SDK collector closed";
+      } else if (context->cancelled) {
+        receipt.status = "cancelled";
+        receipt.reason = context->cancellationReason.empty()
+                             ? "cancelled with code " +
+                                   std::to_string(context->cancellationCode)
+                             : context->cancellationReason;
+      } else if (context->publishCount > 1) {
+        receipt.status = "duplicate_publish";
+        receipt.reason =
+            "one source invocation published multiple worker receipts";
+      } else if (context->malformed) {
+        receipt.status = "malformed_record";
+        receipt.reason = "worker receipt ABI version or size mismatch";
+      } else if (!context->publishCount) {
+        receipt.status = "pending";
+        receipt.reason = "actual SDK launch worker has not published";
+      } else if (receipt.worker.launchStatus != 0) {
+        receipt.status = "launch_failed";
+        receipt.reason = "original SDK launch returned failure";
+      } else if (receipt.worker.deviceQueryStatus != 0 ||
+                 receipt.worker.streamQueryStatus != 0 ||
+                 receipt.worker.taskQueryStatus != 0 ||
+                 receipt.worker.deviceId < 0 || receipt.worker.streamId < 0 ||
+                 !receipt.worker.processId || !receipt.worker.threadId) {
+        receipt.status = "query_failed";
+        receipt.reason =
+            "actual worker identity query failed or was not attempted";
+      } else if (static_cast<uint32_t>(receipt.worker.deviceId) !=
+                 capture->selectedDevice) {
+        receipt.status = "device_mismatch";
+        receipt.reason =
+            "actual SDK launch device differs from selected collector device";
+      } else {
+        receipt.status = "collected";
+      }
+      receipts.push_back(std::move(receipt));
+      if (!capture->active.load())
+        context->drainedAfterClose = true;
+    }
+  }
+  return receipts;
 }
 
 } // namespace proton

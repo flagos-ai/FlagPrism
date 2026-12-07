@@ -7,6 +7,7 @@ Profile correctness tests involving GPU kernels should be placed in `test_profil
 import json
 import flagtree.profiler as profiler
 import pathlib
+from types import SimpleNamespace
 import pytest
 import triton
 from flagtree.profiler.hooks.hook import HookManager
@@ -338,3 +339,156 @@ def test_throw(tmp_path: pathlib.Path):
         profiler.finalize()
     assert "Session has not been initialized: " + str(session_id +
                                                       1) in deactivate_error
+
+
+@pytest.mark.parametrize("driver_backend, expected", [("hcu", "hcu"),
+                                                      ("amd", "roctracer")])
+def test_detail_resolves_hip_driver(driver_backend, expected):
+    from flagtree.profiler.timeline_backends import select_detail_backend
+
+    target = SimpleNamespace(backend="hip", arch="gfx938")
+    driver = type("HIPDriver", (),
+                  {"__module__": f"triton.backends.{driver_backend}.driver"})()
+    assert select_detail_backend(target, driver, None,
+                                 public=True).backend == expected
+    with pytest.raises(ValueError, match="active"):
+        select_detail_backend(target, driver, "cuda", public=True)
+
+
+def test_detail_rejects_unknown_hip_driver():
+    from flagtree.profiler.timeline_backends import select_detail_backend
+
+    with pytest.raises(ValueError, match="cannot select a recorder"):
+        select_detail_backend(SimpleNamespace(backend="hip"),
+                              object(),
+                              None,
+                              public=True)
+
+
+def test_detail_activation_restores_prior_state(monkeypatch):
+    from flagtree.profiler.hooks.timeline_llvm import LLVMTimelineHook, _replace
+    from triton.runtime import _allocation
+    from triton.runtime.jit import JITFunction
+
+    original_run = JITFunction.run
+    original_allocator = _allocation._profile_allocator.get()
+    original_count = InstrumentationHook.active_count
+    host = SimpleNamespace(callback=object())
+    original_callback = host.callback
+
+    class Hook(LLVMTimelineHook):
+        recorder_backend = "test"
+
+        def _timeline_fingerprint(self):
+            return "test-identity"
+
+        def _install_host(self, stack, mode, activation):
+            _replace(stack, host, "callback", self)
+            if self.fail:
+                raise RuntimeError("failed after installing callback")
+
+    hook = object.__new__(Hook)
+    hook._activated = False
+    hook.allocator = lambda *args: None
+    hook.fail = True
+    with pytest.raises(RuntimeError, match="failed after installing callback"):
+        hook.activate()
+    assert host.callback is original_callback
+    assert JITFunction.run is original_run
+    assert _allocation._profile_allocator.get() is original_allocator
+    assert InstrumentationHook.active_count == original_count
+
+    hook.fail = False
+    for _ in range(2):
+        hook.activate()
+        assert host.callback is hook
+        assert _allocation._profile_allocator.get() is hook.allocator
+        hook.deactivate()
+        assert host.callback is original_callback
+        assert JITFunction.run is original_run
+        assert _allocation._profile_allocator.get() is original_allocator
+        assert InstrumentationHook.active_count == original_count
+
+    # A launcher providing its own scratch storage needs no host allocator slot.
+    hook.install_profile_allocator = False
+    monkeypatch.delattr(_allocation, "_profile_allocator")
+    hook.activate()
+    hook.deactivate()
+    assert JITFunction.run is original_run
+
+
+def test_detail_registered_debugger_backend_reaches_collector(
+        tmp_path, monkeypatch):
+    import sys
+    from importlib import import_module
+    from unittest.mock import Mock
+    from flagtree.profiler import timeline_backends as registry
+
+    api = import_module("flagtree.profiler.profile")
+    factory = Mock(side_effect=RuntimeError("collector unavailable"))
+    monkeypatch.setitem(sys.modules, "test_device",
+                        SimpleNamespace(Collector=factory))
+    entry = registry.DetailBackend("test-device", (),
+                                   "test_device:Collector",
+                                   256,
+                                   debugger_launch=registry.DebuggerLaunch(16))
+    monkeypatch.setattr(registry, "_BACKENDS", (entry, ))
+    driver = SimpleNamespace(
+        get_current_target=lambda: SimpleNamespace(backend=entry.backend))
+    runtime = SimpleNamespace(driver=SimpleNamespace(active=driver))
+    monkeypatch.setattr(api, "triton", SimpleNamespace(runtime=runtime))
+
+    with pytest.raises(RuntimeError, match="collector unavailable"):
+        profiler.start(str(tmp_path / "bundle"),
+                       mode=profiler.mode.Detail(level=1, record_capacity=16))
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["record_capacity"] == 16
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_detail_hidden_launch_reclaims_only_completed_writers(tmp_path):
+    from unittest.mock import Mock
+    from flagtree.profiler.hooks.timeline import DebuggerTimelineCollector
+
+    transport = Mock()
+    transport.plan_storage.return_value = {"raw_bytes": 1}
+    transport.torch.device.current_device.return_value = 0
+    transport.launch_buffer.return_value = 1
+    transport.read_raw.return_value = b"x"
+    transport.completion_ready.return_value = False
+    collector = DebuggerTimelineCollector(transport,
+                                          tmp_path / "capture",
+                                          max_pending_bytes=1)
+    collector.device_type = "device"
+    collector.executable_kind = "test"
+    collector._validate_compiled_kernel = Mock()
+    collector._launch_layout = Mock(return_value=({}, 1, 1))
+    collector._launch_evidence = Mock(return_value={})
+    kernel = SimpleNamespace(kernel=b"kernel",
+                             hash="deadbeef",
+                             src=None,
+                             asm={})
+    identity = SimpleNamespace(_flagprism_launch_context={"kernel": kernel},
+                               _flagprism_invocation_identity={
+                                   "binary_id": "deadbeef",
+                                   "evidence": "same_launch_metadata_object"
+                               })
+    launch = {"grid": [1], "_flagprism_launch_identity_object": identity}
+
+    def submit():
+        prepared = collector.prepare_launch({"hash": "deadbeef"}, 0, launch,
+                                            ())
+        prepared.finalize(None)
+
+    submit()
+    with pytest.raises(RuntimeError, match="pending-owner budget"):
+        submit()
+    transport.release.assert_not_called()
+    transport.completion_ready.return_value = True
+    for _ in range(65):
+        submit()
+    directory = tmp_path / "capture.timeline"
+    collector._retain_completed(directory)
+    assert not collector.timeline_pool.invocation_ids
+    assert len(list((directory / "captures").glob("*.raw"))) == 66
+    assert transport.release.call_count == 66

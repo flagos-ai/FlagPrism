@@ -1,51 +1,94 @@
 # FlagTree Profiler - A Profiler for Triton
 
-## Introduction
+FlagTree Profiler records GPU kernel activity for Python workloads. Use Detail
+to see where a Triton kernel spends time and which source lines produced the
+recorded operations.
 
-FlagTree Profiler is a lightweight profiler for Triton, designed to be used for code written in Python and to invoke underlying GPU kernels. FlagTree Profiler provides insightful information about the program context, metadata, and hardware performance metrics of the GPU kernels invoked.
+## Capture and read a kernel timeline
+
+Start with **level 1** to see source-linked phases. Use **level 2** to inspect
+individual observation sites and any additional fields the backend records.
+From a FlagTree installation with the backend's recorder, run:
+
+```bash
+flagtree-profiler --name profile-run --mode detail:level=1 workload.py
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
+```
+
+Choose fresh capture and export paths. To capture only part of the workload,
+start and finish the session in Python:
+
+```python
+from flagtree import profiler
+
+session = profiler.start("kernel-run", mode=profiler.mode.Detail(level=2))
+try:
+    run_kernel()
+finally:
+    profiler.finalize(session)
+```
+
+Open `timeline-views/index.html` to choose a capture and navigate between
+source lines and events. Each capture scope also has two files for Perfetto:
+
+| File | What to look for |
+| --- | --- |
+| `execution.pftrace` | Follow the recorded operations on each observed execution unit. |
+| `pipeline.pftrace` | Follow the same observations by role, such as producer, consumer or wait. |
+
+A wait interval has timestamps at both ends. A gap is time between
+observations. Compare timestamps across execution units only when the export
+identifies a shared clock. On NVIDIA, each selected thread block is captured
+at its compiled size. For standalone HTML, omit `--views both`.
+
+### Collect hardware counters
+
+On NVIDIA, Ascend, HCU and Enflame, the CLI can collect device properties,
+activity samples and available hardware counters. Select the backend
+(`nvidia`, `cann`, `hcu` or `enflame`) and the device your script uses:
+
+```bash
+flagtree-profiler -b nvidia --device 0 --counters --counter-metrics coverage \
+  --replay-mode independent -n run workload.py
+```
+
+The `coverage` preset reruns the script in fresh processes. Use a repeatable
+workload. Open `run/report/index.html` or read `run/ai/counters.json` for each
+metric's source, scope and collection status. Device samples cover the whole
+card. On NVIDIA, SASS counts aggregate invocations of a function, while CUPTI
+PMU counters describe individual profiled ranges. L2 hit rate uses hits and
+misses from the same range and is unavailable when their sum is zero.
+`run/raw/pmu/ranges.json` lists replay passes and range IDs. Launch names
+require an ordered sequence of direct launches on one thread and stream.
+
+The available metrics depend on the SDK and counter permissions. For NVIDIA,
+build with the CUPTI SASS and Range Profiler headers and library. Set
+`CUPTI_ROOT` for a nonstandard SDK location. On HCU and Ascend, add
+`-k instrumentation` for a synchronized host interval and an IR estimate of
+memory bytes. See `flagtree-profiler --help` for device, timeout and counter options.
 
 ## Installation
 
-FlagTree Profiler is maintained in the `FlagPrism` submodule and bundled into the
-main FlagTree wheel. Initialize the submodule and build FlagTree once:
+Build from the FlagTree checkout with the SDK for your GPU. To build a
+specific FlagPrism checkout alongside FlagTree, set `FLAGPRISM_SOURCE_DIR`
+to its absolute path. For example, on NVIDIA:
 
 ```bash
-git submodule update --init --recursive
-FLAGTREE_BACKEND=ascend TRITON_BUILD_FLAGPRISM=ON MAX_JOBS=16 \
-python -m pip install . --no-build-isolation
+unset FLAGTREE_BACKEND
+FLAGPRISM_BACKEND=nvidia TRITON_BUILD_FLAGPRISM=ON \
+  python -m pip install . --no-build-isolation
 ```
 
-The main CMake graph builds `libtriton`, `flagtree.profiler._native`, and the
-Profiler compiler plugin with one LLVM/MLIR configuration. The resulting wheel
-installs `Profiler/python/flagtree_profiler` as `flagtree.profiler`.
-`TRITON_BUILD_FLAGPRISM=OFF` produces a
-core-only wheel; Debugger and Profiler cannot be enabled independently. On
-Ascend, the default CANN `hook="triton"` IR path reuses the bundled Debugger
-runtime, so the two tools are built as one suite.
+This installs `flagtree.profiler` and `flagtree.debugger` in the FlagTree
+wheel. For Moore Threads, set both backend variables to `mthreads`. With
+a FlagTree build configured for AMD or Tianshu, select `FLAGPRISM_BACKEND=amd`
+or `FLAGPRISM_BACKEND=tianshu`, respectively. The AMD build requires ROCm
+and includes ROCtracer and the Detail recorder.
 
-To build a Tianshu-only variant, select the vendor backend explicitly. This
-excludes the Ascend/CANN profiler sources and uses the Tianshu/CoreX runtime
-path:
-
-```bash
-FLAGPRISM_BACKEND=tianshu TRITON_BUILD_FLAGPRISM=ON \
-python -m pip install . --no-build-isolation
-```
-
-For Moore Threads, select `mthreads` in both FlagTree and FlagPrism:
-
-```bash
-FLAGTREE_BACKEND=mthreads FLAGPRISM_BACKEND=mthreads \
-TRITON_BUILD_FLAGPRISM=ON python -m pip install . --no-build-isolation
-```
-
-For NVIDIA, select the NVIDIA-only build. It compiles the CUDA/CUPTI path
-without requiring ROCm headers or libraries:
-
-```bash
-FLAGTREE_BACKEND=nvidia FLAGPRISM_BACKEND=nvidia \
-TRITON_BUILD_FLAGPRISM=ON python -m pip install . --no-build-isolation
-```
+For NVIDIA and MetaX Detail, the FlagTree compiler must expose the optimized
+LLVM hook and the launcher must validate the profiling buffer before
+allocation. For other backend-specific setup, see the
+[Enflame guide](../docs/enflame.md) or the [Ascend guide](docs/ascend.md).
 
 ## Usage
 
@@ -114,8 +157,10 @@ with profiler.scope("test2", {"bytes": 3000}):
 
 ### Backend and mode
 
-FlagTree Profiler supports `nvidia`, `cupti`, `roctracer`, `instrumentation`,
-`cann`, `mthreads`, `tianshu`, and `metax` backends.
+The profiler selects a collector from the active Triton device. Use `--backend`
+on the CLI or `backend=` in Python to select one explicitly. For source-linked
+timelines, select [Detail](#capture-and-read-a-kernel-timeline). For vendor
+counters collected in separate runs, see [counter replay](#collect-hardware-counters).
 
 - **`nvidia`**: The default NVIDIA backend. It uses the in-process CUPTI
   activity stream and supports the derived vendor metrics `launch_stats` (one
@@ -149,26 +194,20 @@ FlagTree Profiler supports `nvidia`, `cupti`, `roctracer`, `instrumentation`,
   memory/API activities. Shared IR hooks add operation and logical byte counts.
   `--rocprof` separately captures per-dispatch hardware counters in one process
   run. See [HCU setup, limits and validation](../docs/hcu.md).
-- **`roctracer`**: Used for AMD GPUs. It supports only the default profiling mode.
+- **`roctracer`**: Collects AMD kernel activity through ROCtracer. Detail uses a separate LLVM recorder on AMD.
 - **`instrumentation`**: Available on both NVIDIA and AMD GPUs, this backend enables collection of custom metrics and advanced instrumentation.
 - **`cann`**: Uses the Ascend vendor adapter and CANN runtime/import path.
 - **`mthreads`**: Uses the native MUPTI callback/activity interface. The
   in-process path reports launch geometry, theoretical occupancy, static
   resource usage and theoretical peak memory bandwidth.
-<!-- FlagPrism：MCPTI reports actual device kernel intervals. -->
-- **`metax`** (alias `maca`): Uses native MCPTI concurrent-kernel activities
-  and API correlation for device duration and session attribution. It does not
-  enable hardware counters or instruction-level instrumentation. See
-  [MetaX setup and validation](../docs/metax.md).
-<!-- FlagPrism end -->
-- **`tianshu`**: Reuses Debugger instrumentation through the CoreX-compatible
-  driver and imports ixKN CSV output. Use the `flagtree-profiler --ixkn` CLI
-  wrapper because ixKN profiles the target process from startup.
-
-By default, FlagTree Profiler automatically selects `nvidia`, `hcu`, `roctracer`,
-`cann`, `mthreads`, `tianshu`, or `metax` based on the active target backend. The `instrumentation`
-backend offers a wide range of mode options for fine-grained profiling, as
-detailed in the `mode.py` file.
+- **`metax`** (alias `maca`): MCPTI activity records provide device kernel
+  times. The adapter can also collect supported MCPTI counter ranges. Detail
+  uses the MACA LLVM recorder. See the [MetaX guide](../docs/metax.md).
+- **`tianshu`**: The Triton IR hook reports operation and memory summaries.
+  Detail records device timestamps. Use `--ixkn` for vendor CSV metrics.
+  See the [CoreX guide](docs/tianshu.md).
+- **`enflame`**: TOPSPTI records activity. GCU300 Detail uses the GCU recorder;
+  TCU provides vendor counters. See the [Enflame guide](../docs/enflame.md).
 
 #### Moore Threads / MUPTI
 
@@ -439,36 +478,6 @@ with profiler.scope("test"):
 ```
 
 The call path of `foo1` will be `test->test1->state0`.
-
-## FlagTree Profiler *vs* nsys
-
-- Runtime overhead (up to 1.5x)
-
-FlagTree Profiler has a lower profiling overhead than nsys. Even for workload with a large number of small GPU kernels, profiler triggers less than ~1.5x overhead.
-
-For GPU-bound workload, both profiler and nsys has similar overhead, with little impact on the workload.
-
-The lower overhead of profiler is due to its less profiling metrics and callbacks compared to nsys.
-
-- Profile size (significantly smaller than nsys)
-
-nsys traces and records every GPU kernel, while profiler aggregates the metrics of GPU kernels under the same calling context.
-
-As a result, profiler's profile size can be up to thousands of times smaller than nsys's profile size, depending on the running time.
-
-- Portability (support different GPUs)
-
-FlagTree Profiler is designed to be portable and can be used on AMD GPUs. nsys only supports NVIDIA GPUs.
-
-- Insights (more insightful than nsys on triton kernels)
-
-FlagTree Profiler can register hooks to analyze the metadata of triton kernels, while nsys cannot. **Note** that the hooks do add additional overhead to profiler.
-
-## FlagTree Profiler *vs* ncu
-
-Similar to the comparison between FlagTree Profiler and Nsight Systems (Nsys), FlagTree Profiler has a lower profiling overhead than Nsight Compute (NCU). We also plan to support instruction sampling on AMD GPUs.
-However, Nsight Compute supports the collection of more detailed metrics than FlagTree Profiler, such as memory access patterns, memory transactions, and other instruction-level metrics.
-In contrast, FlagTree Profiler only supports instruction sampling and is designed to be lightweight and portable.
 
 ## Known issues
 

@@ -172,3 +172,41 @@ def test_metax_ir_and_native_metrics(tmp_path, hook):
 
 
 # FlagPrism end
+
+
+def test_metax_recorder_preserves_ir_literals(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from flagtree import profiler
+
+    recorder = Path(profiler.__file__).parent / "_bin" / "metax-timeline"
+    if not recorder.is_file():
+        found = shutil.which("metax-timeline")
+        if not found:
+            pytest.skip("MetaX recorder not installed")
+        recorder = Path(found)
+    source = tmp_path / "source.ll"
+    output = tmp_path / "out.ll"
+    marker = '@marker = private constant [10 x i8] c"ptx_kernel"'
+    source.write_text(f'''target triple = "mxc-metax-macahca"
+{marker}
+@attr = private constant [14 x i8] c"captures(none)"
+declare void @metaxgpu_kernel(ptr nocapture)
+define protected metaxgpu_kernel void @ptx_kernel(ptr addrspace(1) %out, ptr addrspace(1) %scratch) #0 {{
+  store i32 1, ptr addrspace(1) %out
+  ret void
+}}
+attributes #0 = {{ "metaxgpu-flat-work-group-size"="1,64" }}
+''')
+    subprocess.run([
+        str(recorder),
+        str(source), f"--output={output}",
+        f"--manifest={tmp_path / 'manifest.json'}", "--compact-programs",
+        "--scratch-arg=1", "--flagtree-profile-abi=1"
+    ],
+                   check=True)
+    result = output.read_text()
+    assert marker in result and 'c"captures(none)"' in result
+    assert "define protected metaxgpu_kernel void @ptx_kernel(" in result
+    assert "declare void @metaxgpu_kernel(ptr nocapture)" in result

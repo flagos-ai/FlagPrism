@@ -2,6 +2,8 @@
 
 #include "Debugger/IR/Dialect.h"
 #include "Debugger/Instrumentation/Collectors.h"
+#include "Debugger/Metadata/Passes.h"
+#include "mlir/IR/SymbolTable.h"
 
 #include <algorithm>
 #include <limits>
@@ -11,6 +13,10 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#endif
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -154,6 +160,28 @@ constexpr uint32_t kRecordKindFullValue = 3;
 constexpr uint32_t kRecordKindSummaryCountBundleU64 = 4;
 constexpr uint32_t kRecordKindSummaryValueBundleF32 = 5;
 constexpr uint32_t kRecordKindTimeline = 6;
+constexpr uint32_t kRecordKindDynamicTimeline = 7;
+constexpr StringLiteral kAttrDynamicTimeline =
+    "flagtree.debug.dynamic_timeline_enabled";
+constexpr StringLiteral kAttrSelectedProgram =
+    "flagtree.debug.selected_program";
+constexpr StringLiteral kAttrFirstLastTimeline =
+    "flagtree.debug.dynamic_first_last";
+constexpr StringLiteral kAttrTimelineSlotBytes =
+    "flagtree.debug.dynamic_slot_bytes";
+constexpr StringLiteral kRecordLayoutFirstLastTimeline =
+    "gcu_first_last_timeline_v2";
+constexpr StringLiteral kAttrCensus = "flagtree.debug.source_census";
+constexpr StringLiteral kAttrSelectedActor = "flagtree.debug.selected_actor";
+constexpr StringLiteral kAttrSampleEvery = "flagtree.debug.sample_every";
+constexpr StringLiteral kAttrSelectedSites = "flagtree.debug.selected_sites";
+constexpr StringLiteral kAttrSampleClockSafe =
+    "flagtree.debug.sample_clock_safe";
+constexpr StringLiteral kRecordLayoutDynamicTimeline =
+    "selected_dynamic_timeline_v1";
+// Protocol.h: +16 is recordSize, +20 payloadOffset; +24 is reserved0.
+constexpr int64_t kHeaderAttemptedTotalOffset = 24;
+constexpr uint32_t kRingFlagCounterSaturated = 16;
 constexpr uint32_t kCollectorNanCount = 1;
 constexpr uint32_t kCollectorInfCount = 2;
 constexpr uint32_t kCollectorMeanFinite = 3;
@@ -888,8 +916,9 @@ Value fieldPointer(OpBuilder &builder, Location loc, Value baseBytePtr,
   if (fieldOffset != 0) {
     offset = builder.create<arith::AddIOp>(
         loc, offset,
-        createI64Constant(builder, loc,
-                          static_cast<uint64_t>(fieldOffset / 4)));
+        builder.create<arith::ConstantIntOp>(
+            loc, fieldOffset / 4,
+            cast<IntegerType>(offset.getType()).getWidth()));
   }
   return addWordOffset(builder, loc, baseBytePtr, offset);
 }
@@ -1098,6 +1127,73 @@ int32_t getRecordsPerInstance(Operation *recordOp) {
   return 1;
 }
 
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+bool isDynamicTimeline(ModuleOp module) {
+  auto attr = module->getAttrOfType<BoolAttr>(kAttrDynamicTimeline);
+  return attr && attr.getValue();
+}
+// Launch preparation validates the complete grid and buffer against signed
+// 32-bit bounds before this path runs. Never truncate a wider instance ID.
+Value computeDynamicInstanceId(OpBuilder &builder, Location loc) {
+  Value x = builder.create<triton::GetProgramIdOp>(loc, 0);
+  Value y = builder.create<triton::GetProgramIdOp>(loc, 1);
+  Value z = builder.create<triton::GetProgramIdOp>(loc, 2);
+  Value nx = builder.create<triton::GetNumProgramsOp>(loc, 0);
+  Value ny = builder.create<triton::GetNumProgramsOp>(loc, 1);
+  Value xy = builder.create<arith::MulIOp>(loc, nx, ny);
+  Value yz = builder.create<arith::AddIOp>(
+      loc, builder.create<arith::MulIOp>(loc, y, nx),
+      builder.create<arith::MulIOp>(loc, z, xy));
+  return builder.create<arith::AddIOp>(loc, x, yz);
+}
+bool isFirstLastTimeline(ModuleOp module) {
+  auto attr = module->getAttrOfType<BoolAttr>(kAttrFirstLastTimeline);
+  return attr && attr.getValue();
+}
+Value lastDynamicProgram(OpBuilder &builder, Location loc) {
+  Value nx = builder.create<triton::GetNumProgramsOp>(loc, 0);
+  Value ny = builder.create<triton::GetNumProgramsOp>(loc, 1);
+  Value nz = builder.create<triton::GetNumProgramsOp>(loc, 2);
+  Value xy = builder.create<arith::MulIOp>(loc, nx, ny);
+  return builder.create<arith::SubIOp>(
+      loc, builder.create<arith::MulIOp>(loc, xy, nz),
+      createI32Constant(builder, loc, 1));
+}
+Value loadDynamicHeaderI32(OpBuilder &builder, Location loc, Value ptr,
+                           int64_t offset) {
+  return loadI32(builder, loc,
+                 fieldPointer(builder, loc, ptr,
+                              createI32Constant(builder, loc, 0), offset,
+                              builder.getI32Type()));
+}
+uint32_t dynamicOption(ModuleOp module, StringRef name, uint32_t fallback) {
+  auto attr = module->getAttrOfType<IntegerAttr>(name);
+  return attr ? static_cast<uint32_t>(attr.getInt()) : fallback;
+}
+Value selectedDynamicWriter(OpBuilder &builder, Location loc, ModuleOp module,
+                            Value logicalInstanceId = {}) {
+  builder.getContext()->getOrLoadDialect<gpu::GPUDialect>();
+  if (!logicalInstanceId)
+    logicalInstanceId = computeDynamicInstanceId(builder, loc);
+  Value programSelected = builder.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, logicalInstanceId,
+      createI32Constant(builder, loc,
+                        dynamicOption(module, kAttrSelectedProgram, 0)));
+  if (isFirstLastTimeline(module)) {
+    Value last = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, logicalInstanceId,
+        lastDynamicProgram(builder, loc));
+    programSelected = builder.create<arith::OrIOp>(loc, programSelected, last);
+  }
+  Value actor = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+  Value actorSelected = builder.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, actor,
+      builder.create<arith::ConstantIndexOp>(
+          loc, dynamicOption(module, kAttrSelectedActor, 0)));
+  return builder.create<arith::AndIOp>(loc, programSelected, actorSelected);
+}
+#endif
+
 struct RecordLoweringContext {
   Value ctrlBytePtr;
   Value logicalInstanceId;
@@ -1107,6 +1203,13 @@ struct RecordLoweringContext {
   Value payloadInstanceBaseBytes;
   int32_t recordsPerInstance = 1;
   uint64_t payloadBytesPerInstance = 0;
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  Value dynamicCursor;
+  Value selectedWriter;
+  uint32_t selectedActor = 0;
+  uint32_t sampleEvery = 1;
+  bool dynamicTimeline = false;
+#endif
 };
 
 RecordLoweringContext
@@ -1120,30 +1223,174 @@ createRecordLoweringContext(OpBuilder &builder, FunctionOpInterface func,
   Location loc = func.getLoc();
   int32_t normalizedRecordsPerInstance =
       std::max<int32_t>(1, recordsPerInstance);
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  ModuleOp module = func->getParentOfType<ModuleOp>();
+  bool dynamic = module && isDynamicTimeline(module);
+  Value logicalInstanceId = dynamic ? computeDynamicInstanceId(builder, loc)
+                                    : computeLogicalInstanceId(builder, loc);
+#else
   Value logicalInstanceId = computeLogicalInstanceId(builder, loc);
-  Value recordsPerInstanceI64 = createI64Constant(
-      builder, loc, static_cast<uint64_t>(normalizedRecordsPerInstance));
-  Value instanceBase = builder.create<arith::MulIOp>(loc, logicalInstanceId,
-                                                     recordsPerInstanceI64);
+#endif
+  Value recordsPerInstanceI64 = builder.create<arith::ConstantIntOp>(
+      loc, normalizedRecordsPerInstance,
+      cast<IntegerType>(logicalInstanceId.getType()).getWidth());
+  Value instanceBase;
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  if (dynamic)
+    instanceBase = createI32Constant(builder, loc, 0);
+  else
+#endif
+    instanceBase = builder.create<arith::MulIOp>(loc, logicalInstanceId,
+                                                 recordsPerInstanceI64);
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  // New storage ABI: independently published per-program rings in compact
+  // first/last slots. No all-grid allocation and no shared write cursor.
+  if (dynamic && isFirstLastTimeline(module)) {
+    Value notFirst = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ne, logicalInstanceId,
+        createI32Constant(builder, loc, 0));
+    Value offset = builder.create<arith::SelectOp>(
+        loc, notFirst,
+        createI32Constant(builder, loc,
+                          dynamicOption(module, kAttrTimelineSlotBytes, 0) / 4),
+        createI32Constant(builder, loc, 0));
+    ctrlBytePtr = builder.create<triton::AddPtrOp>(loc, ctrlBytePtr.getType(),
+                                                   ctrlBytePtr, offset);
+  }
+  Value selectedWriter;
+  Value capacity;
+  Value payloadOffset;
+  if (module && isDynamicTimeline(module)) {
+    selectedWriter =
+        selectedDynamicWriter(builder, loc, module, logicalInstanceId);
+    // Unselected programs/work-items must not perform the observer's global
+    // header traffic merely because they share the instrumented binary.
+    auto readHeader = builder.create<scf::IfOp>(
+        loc, TypeRange{builder.getI32Type(), builder.getI32Type()},
+        selectedWriter, true);
+    {
+      OpBuilder::InsertionGuard nested(builder);
+      builder.setInsertionPointToStart(readHeader.thenBlock());
+      Value cap = loadDynamicHeaderI32(builder, loc, ctrlBytePtr,
+                                       kHeaderCapacityOffset);
+      Value payload = loadDynamicHeaderI32(builder, loc, ctrlBytePtr,
+                                           kHeaderPayloadOffsetOffset);
+      builder.create<scf::YieldOp>(loc, ValueRange{cap, payload});
+      builder.setInsertionPointToStart(readHeader.elseBlock());
+      Value zero = createI32Constant(builder, loc, 0);
+      builder.create<scf::YieldOp>(loc, ValueRange{zero, zero});
+    }
+    capacity = readHeader->getResult(0);
+    payloadOffset = readHeader->getResult(1);
+  } else {
+    capacity =
+        loadRingHeaderI32(builder, loc, ctrlBytePtr, kHeaderCapacityOffset);
+    payloadOffset = loadRingHeaderI32(builder, loc, ctrlBytePtr,
+                                      kHeaderPayloadOffsetOffset);
+  }
+#else
   Value capacity =
       loadRingHeaderI32(builder, loc, ctrlBytePtr, kHeaderCapacityOffset);
-  Value capacityI64 =
-      builder.create<arith::ExtUIOp>(loc, builder.getI64Type(), capacity);
   Value payloadOffset =
       loadRingHeaderI32(builder, loc, ctrlBytePtr, kHeaderPayloadOffsetOffset);
-  Value payloadOffsetBytes =
-      builder.create<arith::ExtUIOp>(loc, builder.getI64Type(), payloadOffset);
-  Value payloadInstanceBaseBytes = builder.create<arith::MulIOp>(
-      loc, logicalInstanceId,
-      createI64Constant(builder, loc, payloadBytesPerInstance));
-  return RecordLoweringContext{ctrlBytePtr,
-                               logicalInstanceId,
-                               instanceBase,
-                               capacityI64,
-                               payloadOffsetBytes,
-                               payloadInstanceBaseBytes,
-                               normalizedRecordsPerInstance,
-                               payloadBytesPerInstance};
+#endif
+  Value capacityI64, payloadOffsetBytes, payloadInstanceBaseBytes;
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  if (dynamic) {
+    capacityI64 = capacity;
+    payloadOffsetBytes = payloadOffset;
+    payloadInstanceBaseBytes = createI32Constant(builder, loc, 0);
+  } else
+#endif
+  {
+    capacityI64 =
+        builder.create<arith::ExtUIOp>(loc, builder.getI64Type(), capacity);
+    payloadOffsetBytes = builder.create<arith::ExtUIOp>(
+        loc, builder.getI64Type(), payloadOffset);
+    payloadInstanceBaseBytes = builder.create<arith::MulIOp>(
+        loc, logicalInstanceId,
+        createI64Constant(builder, loc, payloadBytesPerInstance));
+  }
+  RecordLoweringContext ctx{ctrlBytePtr,
+                            logicalInstanceId,
+                            instanceBase,
+                            capacityI64,
+                            payloadOffsetBytes,
+                            payloadInstanceBaseBytes,
+                            normalizedRecordsPerInstance,
+                            payloadBytesPerInstance};
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  if (module && isDynamicTimeline(module)) {
+    ctx.dynamicTimeline = true;
+    ctx.selectedActor = dynamicOption(module, kAttrSelectedActor, 0);
+    ctx.sampleEvery = dynamicOption(module, kAttrSampleEvery, 1);
+    ctx.selectedWriter = selectedWriter;
+    if (isFirstLastTimeline(module)) {
+      // The hidden argument is !tt.ptr<i32>: pointer offsets are WORDS.
+      // A distinct arrival flag makes an initialized-but-never-written ring
+      // distinguishable from an observed program with zero selected events.
+      auto arrived = builder.create<scf::IfOp>(loc, selectedWriter, false);
+      OpBuilder::InsertionGuard arrivalGuard(builder);
+      builder.setInsertionPointToStart(arrived.thenBlock());
+      Value flags =
+          loadDynamicHeaderI32(builder, loc, ctrlBytePtr, kHeaderFlagsOffset);
+      flags = builder.create<arith::OrIOp>(loc, flags,
+                                           createI32Constant(builder, loc, 32));
+      storeI32Value(builder, loc, ctrlBytePtr,
+                    createI32Constant(builder, loc, 0), kHeaderFlagsOffset,
+                    flags, builder.create<arith::ConstantIntOp>(loc, 1, 1));
+    }
+
+    builder.getContext()->getOrLoadDialect<memref::MemRefDialect>();
+    ctx.dynamicCursor = builder.create<memref::AllocaOp>(
+        loc, MemRefType::get({2}, builder.getI32Type()));
+    // The sampling predicate below reads this private cursor on every work
+    // item, including unselected writers. Initialize every private instance;
+    // otherwise sampleEvery > 1 branches on an undefined value. This adds no
+    // global observer/header traffic for unselected programs or work items.
+    Value zero = createI32Constant(builder, loc, 0);
+    for (int i = 0; i < 2; ++i)
+      builder.create<memref::StoreOp>(
+          loc, zero, ctx.dynamicCursor,
+          ValueRange{builder.create<arith::ConstantIndexOp>(loc, i)});
+    if (ctx.sampleEvery > 1) {
+      SmallVector<Operation *> reads;
+      func.walk([&](Operation *op) {
+        if (op->hasAttr(kAttrSampleClockSafe))
+          reads.push_back(op);
+      });
+      for (Operation *read : reads) {
+        OpBuilder::InsertionGuard nested(builder);
+        builder.setInsertionPoint(read);
+        // Region-free sites have no intervening nested record publication,
+        // so both endpoints see the same attempted ordinal as their writer.
+        // A region-bearing interval may contain other events; keep its reads.
+        Value ordinal = builder.create<memref::LoadOp>(
+            loc, ctx.dynamicCursor,
+            ValueRange{builder.create<arith::ConstantIndexOp>(loc, 1)});
+        Value remainder = builder.create<arith::RemUIOp>(
+            loc, ordinal, createI32Constant(builder, loc, ctx.sampleEvery));
+        Value selected = builder.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::eq, remainder,
+            createI32Constant(builder, loc, 0));
+        auto gate = builder.create<scf::IfOp>(loc, read->getResultTypes(),
+                                              selected, true);
+        SmallVector<Value> clocks(read->getResults());
+        for (auto result : llvm::enumerate(clocks))
+          result.value().replaceAllUsesWith(gate->getResult(result.index()));
+        read->moveBefore(gate.thenBlock(), gate.thenBlock()->begin());
+        builder.setInsertionPointToEnd(gate.thenBlock());
+        builder.create<scf::YieldOp>(loc, clocks);
+        builder.setInsertionPointToStart(gate.elseBlock());
+        SmallVector<Value> zeros(clocks.size(),
+                                 createI32Constant(builder, loc, 0));
+        builder.create<scf::YieldOp>(loc, zeros);
+        read->removeAttr(kAttrSampleClockSafe);
+      }
+    }
+  }
+#endif
+  return ctx;
 }
 
 ReservedRecordSlot reserveDeterministicRecordSlot(
@@ -2826,6 +3073,231 @@ void emitTimelineStores(OpBuilder &builder, Location loc, Operation *recordOp,
   storeRecordWords(builder, loc, ctrlBytePtr, recordOffset, words, inBounds);
 }
 
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+// Each GCU work-item receives its own complete 16-word logical vector.
+// The sole-writer branch activates only actor 0. Repeating both values and
+// offsets preserves its complete record under the backend's tensor partition.
+// Actual GCU ownership and raw bytes must be validated before enabling this.
+void storePerWorkItemRecordVector(OpBuilder &builder, Location loc,
+                                  Value ctrlPtr, Value recordOffset,
+                                  ArrayRef<Value> words, uint32_t workItems) {
+  assert(recordOffset.getType() == builder.getI32Type());
+  assert(words.size() == kRecordWords && workItems >= 1 && workItems <= 32);
+  auto type =
+      RankedTensorType::get({kRecordWords * workItems}, builder.getI32Type());
+  Value lanes = builder.create<triton::MakeRangeOp>(
+      loc, type, 0, static_cast<int32_t>(kRecordWords * workItems));
+  Value wordIndices = builder.create<arith::RemUIOp>(
+      loc, lanes, createIntegerConstantLike(builder, loc, type, kRecordWords));
+  Value offsets = builder.create<arith::AddIOp>(
+      loc, wordIndices,
+      builder.create<triton::SplatOp>(loc, type, recordOffset));
+  Value ptrs = addWordOffsetLike(builder, loc, ctrlPtr, offsets);
+  Value values = createIntegerConstantLike(builder, loc, type, 0);
+  for (auto indexed : llvm::enumerate(words)) {
+    Value mask = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, wordIndices,
+        createIntegerConstantLike(builder, loc, type, indexed.index()));
+    Value word = builder.create<triton::SplatOp>(loc, type, indexed.value());
+    values = builder.create<arith::SelectOp>(loc, mask, word, values);
+  }
+  storeValue(builder, loc, ptrs, values);
+}
+
+// A census cell belongs exclusively to (logical program, work-item 0, site).
+// No shared append cursor or atomic operation participates in this layout.
+void emitCensusStore(OpBuilder &builder, Operation *targetOp, Value ctrlPtr,
+                     uint32_t column, uint32_t sites, uint32_t workItems) {
+  Location loc = targetOp->getLoc();
+  builder.setInsertionPointAfter(targetOp);
+  builder.getContext()->getOrLoadDialect<gpu::GPUDialect>();
+  Value actor = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+  Value zeroIndex = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value selected = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                                 actor, zeroIndex);
+  auto writer = builder.create<scf::IfOp>(loc, selected, false);
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToStart(writer.thenBlock());
+  Value cell = builder.create<arith::AddIOp>(
+      loc,
+      builder.create<arith::MulIOp>(loc, computeDynamicInstanceId(builder, loc),
+                                    createI32Constant(builder, loc, sites)),
+      createI32Constant(builder, loc, column));
+  Value offset = builder.create<arith::AddIOp>(
+      loc, createI32Constant(builder, loc, kRingHeaderBytes / 4),
+      builder.create<arith::MulIOp>(
+          loc, cell, createI32Constant(builder, loc, kRecordWords)));
+  Value oldCount = loadI32(
+      builder, loc,
+      fieldPointer(builder, loc, ctrlPtr, offset, 0, builder.getI32Type()));
+  Value oldFlags = loadI32(
+      builder, loc,
+      fieldPointer(builder, loc, ctrlPtr, offset, 4, builder.getI32Type()));
+  Value saturated = builder.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, oldCount,
+      createI32Constant(builder, loc, std::numeric_limits<uint32_t>::max()));
+  Value next = builder.create<arith::AddIOp>(
+      loc, oldCount, createI32Constant(builder, loc, 1));
+  Value count = builder.create<arith::SelectOp>(loc, saturated, oldCount, next);
+  Value flags = builder.create<arith::OrIOp>(
+      loc, oldFlags,
+      builder.create<arith::SelectOp>(loc, saturated,
+                                      createI32Constant(builder, loc, 3),
+                                      createI32Constant(builder, loc, 1)));
+  SmallVector<Value, kRecordWords> words(kRecordWords,
+                                         createI32Constant(builder, loc, 0));
+  words[0] = count;
+  words[1] = flags;
+  storePerWorkItemRecordVector(builder, loc, ctrlPtr, offset, words, workItems);
+}
+
+// Every state change and staging store is inside the sole-writer branch.
+// Cursor state is private to the selected invocation; no global atomic is used.
+void emitDynamicTimelineStores(OpBuilder &builder, Location loc,
+                               Operation *recordOp,
+                               const RecordLoweringContext &ctx) {
+  auto selected = builder.create<scf::IfOp>(loc, ctx.selectedWriter, false);
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToStart(selected.thenBlock());
+  Value idx0 = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value idx1 = builder.create<arith::ConstantIndexOp>(loc, 1);
+  Value ordinal =
+      builder.create<memref::LoadOp>(loc, ctx.dynamicCursor, ValueRange{idx1});
+  Value one = createI32Constant(builder, loc, 1);
+  Value zero = createI32Constant(builder, loc, 0);
+  Value trueMask = builder.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value headerBase = createI32Constant(builder, loc, 0);
+  Value hasCounterRoom = builder.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::ne, ordinal,
+      createI32Constant(builder, loc, std::numeric_limits<uint32_t>::max()));
+  auto counterRoom = builder.create<scf::IfOp>(loc, hasCounterRoom, true);
+  {
+    OpBuilder::InsertionGuard nested(builder);
+    builder.setInsertionPointToStart(counterRoom.elseBlock());
+    Value flags =
+        loadDynamicHeaderI32(builder, loc, ctx.ctrlBytePtr, kHeaderFlagsOffset);
+    flags = builder.create<arith::OrIOp>(
+        loc, flags, createI32Constant(builder, loc, kRingFlagCounterSaturated));
+    storeI32Value(builder, loc, ctx.ctrlBytePtr, headerBase, kHeaderFlagsOffset,
+                  flags, trueMask);
+  }
+  builder.setInsertionPointToStart(counterRoom.thenBlock());
+  Value nextOrdinal = builder.create<arith::AddIOp>(loc, ordinal, one);
+  builder.create<memref::StoreOp>(loc, nextOrdinal, ctx.dynamicCursor,
+                                  ValueRange{idx1});
+  storeI32Value(builder, loc, ctx.ctrlBytePtr, headerBase,
+                kHeaderAttemptedTotalOffset, nextOrdinal, trueMask);
+  Value sampleRemainder = builder.create<arith::RemUIOp>(
+      loc, ordinal, createI32Constant(builder, loc, ctx.sampleEvery));
+  Value takeSample = builder.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, sampleRemainder, zero);
+  auto sampled = builder.create<scf::IfOp>(loc, takeSample, false);
+  builder.setInsertionPointToStart(sampled.thenBlock());
+  Value slot =
+      builder.create<memref::LoadOp>(loc, ctx.dynamicCursor, ValueRange{idx0});
+  Value nextSlot = builder.create<arith::AddIOp>(loc, slot, one);
+  builder.create<memref::StoreOp>(loc, nextSlot, ctx.dynamicCursor,
+                                  ValueRange{idx0});
+  Value inBounds = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                                 slot, ctx.capacityI64);
+  auto capacity = builder.create<scf::IfOp>(loc, inBounds, true);
+  {
+    OpBuilder::InsertionGuard nested(builder);
+    builder.setInsertionPointToStart(capacity.thenBlock());
+    Value recordOffset = builder.create<arith::AddIOp>(
+        loc, createI32Constant(builder, loc, kRingHeaderBytes / 4),
+        builder.create<arith::MulIOp>(
+            loc, slot, createI32Constant(builder, loc, kRecordWords)));
+    std::pair<Value, Value> program{ctx.logicalInstanceId, zero};
+    std::pair<Value, Value> start{recordOp->getOperand(0),
+                                  recordOp->getOperand(1)};
+    std::pair<Value, Value> end{recordOp->getOperand(2),
+                                recordOp->getOperand(3)};
+    Value low = builder.create<arith::SubIOp>(loc, end.first, start.first);
+    Value borrowed = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ult, end.first, start.first);
+    Value borrow =
+        builder.create<arith::ExtUIOp>(loc, builder.getI32Type(), borrowed);
+    Value high = builder.create<arith::SubIOp>(
+        loc, builder.create<arith::SubIOp>(loc, end.second, start.second),
+        borrow);
+    std::pair<Value, Value> duration{low, high};
+    auto opId = recordOp->getAttrOfType<IntegerAttr>("op_id");
+    Value actorOrClockIdentity =
+        createI32Constant(builder, loc, ctx.selectedActor);
+    if (isFirstLastTimeline(recordOp->getParentOfType<ModuleOp>())) {
+      // Feature clock_identity_version=1 repurposes only the compact
+      // publisher's actor word. Its selected work-item remains metadata actor
+      // zero. Keep the FULL register: masking to a local SIP index aliases
+      // distinct counter epochs observed on real hardware.
+      ModuleOp module = recordOp->getParentOfType<ModuleOp>();
+      constexpr StringLiteral symbol = "flagprism_gcu_clock_identity_v1";
+      if (!module.lookupSymbol<LLVM::LLVMFuncOp>(symbol)) {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(module.getBody());
+        builder.create<LLVM::LLVMFuncOp>(
+            loc, symbol, LLVM::LLVMFunctionType::get(builder.getI32Type(), {}));
+      }
+      actorOrClockIdentity =
+          builder
+              .create<LLVM::CallOp>(loc, TypeRange{builder.getI32Type()},
+                                    symbol, ValueRange{})
+              ->getResult(0);
+    }
+    SmallVector<Value, kRecordWords> words = {
+        createI32Constant(builder, loc, kRecordKindDynamicTimeline),
+        createI32Constant(builder, loc, static_cast<uint32_t>(opId.getInt())),
+        program.first,
+        program.second,
+        start.first,
+        start.second,
+        end.first,
+        end.second,
+        duration.first,
+        duration.second,
+        actorOrClockIdentity,
+        slot,
+        ordinal,
+        zero,
+        createI32Constant(builder, loc, 0x4e563031u),
+        createI32Constant(builder, loc, 0x46504459u)};
+    // A logical tensor<16xi32> store is partitioned over GCU work-items.
+    // Only work-item 0 is active here, so publish scalar words instead of
+    // accidentally storing only that work-item's fraction of the record.
+    uint32_t publicationWorkItems =
+        dynamicOption(recordOp->getParentOfType<ModuleOp>(),
+                      "flagtree.debug.dynamic_publication_work_items", 0);
+    if (publicationWorkItems) {
+      storePerWorkItemRecordVector(builder, loc, ctx.ctrlBytePtr, recordOffset,
+                                   words, publicationWorkItems);
+    } else {
+      for (auto word : llvm::enumerate(words))
+        storeI32Value(builder, loc, ctx.ctrlBytePtr, recordOffset,
+                      static_cast<int64_t>(word.index()) * 4, word.value(),
+                      trueMask);
+    }
+  }
+  {
+    OpBuilder::InsertionGuard nested(builder);
+    builder.setInsertionPointToStart(capacity.elseBlock());
+    Value drops = loadDynamicHeaderI32(builder, loc, ctx.ctrlBytePtr,
+                                       kHeaderOverflowCountOffset);
+    drops = builder.create<arith::AddIOp>(loc, drops, one);
+    storeI32Value(builder, loc, ctx.ctrlBytePtr, headerBase,
+                  kHeaderOverflowCountOffset, drops, trueMask);
+    Value flags =
+        loadDynamicHeaderI32(builder, loc, ctx.ctrlBytePtr, kHeaderFlagsOffset);
+    flags = builder.create<arith::OrIOp>(
+        loc, flags, createI32Constant(builder, loc, kRingFlagOverflow));
+    storeI32Value(builder, loc, ctx.ctrlBytePtr, headerBase, kHeaderFlagsOffset,
+                  flags, trueMask);
+  }
+  builder.setInsertionPointAfter(capacity);
+  storeI32Value(builder, loc, ctx.ctrlBytePtr, headerBase,
+                kHeaderWriteIdxOffset, nextSlot, trueMask);
+}
+#endif
+
 bool canLowerRecordOp(Operation *op) {
   StringRef opName = op->getName().getStringRef();
   if (opName == kRecordSummaryOpName)
@@ -2843,8 +3315,14 @@ bool canLowerRecordOp(Operation *op) {
     return op->getAttrOfType<IntegerAttr>("op_id") && hasPointerOperand(op);
   if (opName == kRecordFullValueRefOpName)
     return op->getNumOperands() == 1 && op->getAttrOfType<IntegerAttr>("op_id");
-  if (opName == kRecordTimelineOpName)
+  if (opName == kRecordTimelineOpName) {
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+    if (isDynamicTimeline(op->getParentOfType<ModuleOp>()))
+      return op->getNumOperands() == 4 &&
+             op->getAttrOfType<IntegerAttr>("op_id");
+#endif
     return op->getNumOperands() == 2 && op->getAttrOfType<IntegerAttr>("op_id");
+  }
   return false;
 }
 
@@ -2853,7 +3331,7 @@ void lowerOneRecordOp(OpBuilder &builder, Operation *recordOp,
   Location loc = recordOp->getLoc();
   builder.setInsertionPoint(recordOp);
   StringRef opName = recordOp->getName().getStringRef();
-#ifdef FLAGPRISM_BACKEND_ENFLAME
+#if defined(FLAGPRISM_BACKEND_ENFLAME) || defined(FLAGPRISM_BACKEND_ASCEND)
   // L2 already exports the complete observed tensor. Its summary bundles are
   // reconstructed from that payload on the host, avoiding duplicate device
   // reductions and their register pressure. L1 keeps device-side summaries.
@@ -2892,6 +3370,13 @@ void lowerOneRecordOp(OpBuilder &builder, Operation *recordOp,
     emitFullValueRefStores(builder, loc, recordOp, ctx, slot.recordOffset,
                            slot.inBounds);
   } else if (opName == kRecordTimelineOpName) {
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+    if (ctx.dynamicTimeline) {
+      emitDynamicTimelineStores(builder, loc, recordOp, ctx);
+      recordOp->erase();
+      return;
+    }
+#endif
     ReservedRecordSlot slot =
         reserveDeterministicRecordSlot(builder, loc, recordOp, ctx);
     emitTimelineStores(builder, loc, recordOp, ctx.ctrlBytePtr,
@@ -3219,6 +3704,12 @@ appendFullDumpPlanEntry(llvm::SmallVectorImpl<FullDumpPlanEntry> &fullDumpPlan,
                         int32_t recordIndex,
                         const InstrumentationTarget &target,
                         const FullDumpSpec &spec, uint64_t nextPayloadOffset) {
+#ifdef FLAGPRISM_BACKEND_ASCEND
+  // Different AICores may write back a whole 64-byte cache line. Separate
+  // adjacent programs' payloads even when the ring header shifts their base.
+  if (nextPayloadOffset == 0)
+    nextPayloadOffset = 64;
+#endif
   uint64_t alignedOffset = alignTo(nextPayloadOffset, spec.elementBytes);
   uint64_t payloadLength =
       spec.elementCount * static_cast<uint64_t>(spec.elementBytes);
@@ -3292,7 +3783,7 @@ Operation *createRecordSummaryBundleOp(OpBuilder &builder, Operation *anchor,
   state.addAttribute("collectors", target.collectors);
   // Only a target with its own value payload can reconstruct its summary.
   // A different L2 target in the same kernel must not suppress L1 summaries.
-#ifdef FLAGPRISM_BACKEND_ENFLAME
+#if defined(FLAGPRISM_BACKEND_ENFLAME) || defined(FLAGPRISM_BACKEND_ASCEND)
   if (target.hasFullValueRef)
     state.addAttribute("host_summary", builder.getUnitAttr());
 #endif
@@ -3395,8 +3886,95 @@ Operation *createRecordFullValueRefOp(OpBuilder &builder, Operation *anchor,
   return builder.create(state);
 }
 
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+SmallVector<Value> createDynamicClockWords(OpBuilder &builder, Location loc,
+                                           bool sampleClockSafe) {
+  builder.getContext()->getOrLoadDialect<LLVM::LLVMDialect>();
+  ModuleOp module =
+      builder.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  constexpr StringLiteral symbol = "_ZN4tops12global_timerEv";
+  if (!module.lookupSymbol<LLVM::LLVMFuncOp>(symbol)) {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(module.getBody());
+    builder.create<LLVM::LLVMFuncOp>(
+        loc, symbol, LLVM::LLVMFunctionType::get(builder.getI64Type(), {}));
+  }
+  Value selected = selectedDynamicWriter(builder, loc, module);
+  auto read = builder.create<scf::IfOp>(
+      loc, TypeRange{builder.getI32Type(), builder.getI32Type()}, selected,
+      true);
+  if (sampleClockSafe)
+    read->setAttr(kAttrSampleClockSafe, builder.getUnitAttr());
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(read.thenBlock());
+    Value clock =
+        builder
+            .create<LLVM::CallOp>(loc, TypeRange{builder.getI64Type()}, symbol,
+                                  ValueRange{})
+            ->getResult(0);
+    Value low = builder.create<LLVM::TruncOp>(loc, builder.getI32Type(), clock);
+    Value shift = builder.create<LLVM::ConstantOp>(
+        loc, builder.getI64Type(), builder.getI64IntegerAttr(32));
+    Value upper = builder.create<LLVM::LShrOp>(loc, clock, shift);
+    Value high =
+        builder.create<LLVM::TruncOp>(loc, builder.getI32Type(), upper);
+    builder.create<scf::YieldOp>(loc, ValueRange{low, high});
+    builder.setInsertionPointToStart(read.elseBlock());
+    Value zero = createI32Constant(builder, loc, 0);
+    builder.create<scf::YieldOp>(loc, ValueRange{zero, zero});
+  }
+  return {read->getResult(0), read->getResult(1)};
+}
+#endif
+
 Value createDeviceCycleRead(OpBuilder &builder, Location loc,
-                            StringRef timelineBackend) {
+                            StringRef timelineBackend, bool sampleClockSafe) {
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  // Read the installed SDK's free-running, read-only global counter. The
+  // enflame compiler links the matching SDK library and enables scalar i64.
+  // Unlike begin/end_clock, this primitive does not reset/configure timers.
+  // LLVM calls are legal through GCU lowering; a func.func external declaration
+  // crashes the SDK private-tag pass, and arbitrary tt.extern_elementwise
+  // symbols are rejected by its Triton legalization.
+  builder.getContext()->getOrLoadDialect<LLVM::LLVMDialect>();
+  ModuleOp module =
+      builder.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  constexpr StringLiteral symbol = "_ZN4tops12global_timerEv";
+  if (!module.lookupSymbol<LLVM::LLVMFuncOp>(symbol)) {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(module.getBody());
+    auto type = LLVM::LLVMFunctionType::get(builder.getI64Type(), {});
+    builder.create<LLVM::LLVMFuncOp>(loc, symbol, type);
+  }
+  module->setAttr("flagtree.debug.clock_domain",
+                  builder.getStringAttr("enflame.sdk.global_timer"));
+  module->setAttr("flagtree.debug.clock_bits", builder.getI32IntegerAttr(46));
+  module->setAttr("flagtree.debug.clock_unit", builder.getStringAttr("tick"));
+  if (isDynamicTimeline(module)) {
+    Value selected = selectedDynamicWriter(builder, loc, module);
+    auto read = builder.create<scf::IfOp>(loc, TypeRange{builder.getI64Type()},
+                                          selected, true);
+    {
+      OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPointToStart(read.thenBlock());
+      auto call = builder.create<LLVM::CallOp>(
+          loc, TypeRange{builder.getI64Type()}, symbol, ValueRange{});
+      if (sampleClockSafe)
+        call->setAttr(kAttrSampleClockSafe, builder.getUnitAttr());
+      Value clock = call->getResult(0);
+      builder.create<scf::YieldOp>(loc, ValueRange{clock});
+      builder.setInsertionPointToStart(read.elseBlock());
+      builder.create<scf::YieldOp>(
+          loc, ValueRange{createI64Constant(builder, loc, 0)});
+    }
+    return read->getResult(0);
+  }
+  return builder
+      .create<LLVM::CallOp>(loc, TypeRange{builder.getI64Type()}, symbol,
+                            ValueRange{})
+      ->getResult(0);
+#else
   OperationState state(loc, "tt.elementwise_inline_asm");
   // FlagPrism: NVIDIA's `%globaltimer` is a device-wide nanosecond clock and
   // is the CUDA counterpart of Ascend's SYS_CNT register. Keep the existing
@@ -3411,6 +3989,7 @@ Value createDeviceCycleRead(OpBuilder &builder, Location loc,
   state.addAttribute("packed_element", builder.getI32IntegerAttr(1));
   state.addTypes(builder.getI64Type());
   return builder.create(state)->getResult(0);
+#endif
 }
 
 Operation *createRecordTimelineOp(OpBuilder &builder, Operation *anchor,
@@ -3421,12 +4000,30 @@ Operation *createRecordTimelineOp(OpBuilder &builder, Operation *anchor,
     return anchor;
 
   builder.setInsertionPoint(target.op);
-  Value startCycle =
-      createDeviceCycleRead(builder, target.op->getLoc(), timelineBackend);
+  const bool sampleClockSafe = target.op->getNumRegions() == 0;
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  if (isDynamicTimeline(target.op->getParentOfType<ModuleOp>())) {
+    auto start =
+        createDynamicClockWords(builder, target.op->getLoc(), sampleClockSafe);
+    builder.setInsertionPointAfter(anchor);
+    auto end =
+        createDynamicClockWords(builder, target.op->getLoc(), sampleClockSafe);
+    OperationState state(target.op->getLoc(), kRecordTimelineOpName);
+    state.addOperands({start[0], start[1], end[0], end[1]});
+    state.addAttribute("op_id", builder.getI32IntegerAttr(target.opId));
+    state.addAttribute("scope_id", builder.getI32IntegerAttr(target.scopeId));
+    state.addAttribute(kAttrRecordIndex,
+                       builder.getI32IntegerAttr(recordIndex));
+    builder.setInsertionPointAfter(end[0].getDefiningOp());
+    return builder.create(state);
+  }
+#endif
+  Value startCycle = createDeviceCycleRead(builder, target.op->getLoc(),
+                                           timelineBackend, sampleClockSafe);
 
   builder.setInsertionPointAfter(anchor);
-  Value endCycle =
-      createDeviceCycleRead(builder, target.op->getLoc(), timelineBackend);
+  Value endCycle = createDeviceCycleRead(builder, target.op->getLoc(),
+                                         timelineBackend, sampleClockSafe);
 
   OperationState state(target.op->getLoc(), kRecordTimelineOpName);
   state.addOperands({startCycle, endCycle});
@@ -3474,8 +4071,14 @@ void insertRecordOps(OpBuilder &builder, const InstrumentationTarget &target,
 
   Operation *anchor = target.op;
   if (target.hasTimeline) {
-    appendRecordPlanEntry(recordPlan, nextRecordIndex, target,
-                          kRecordKindTimeline);
+    appendRecordPlanEntry(
+        recordPlan, nextRecordIndex, target,
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+        isDynamicTimeline(target.op->getParentOfType<ModuleOp>())
+            ? kRecordKindDynamicTimeline
+            :
+#endif
+            kRecordKindTimeline);
     anchor = createRecordTimelineOp(builder, anchor, target, nextRecordIndex++,
                                     timelineBackend);
   }
@@ -3676,6 +4279,117 @@ bool simplifyOneDebugRecordMaterialize(
   return true;
 }
 
+#ifdef FLAGPRISM_BACKEND_ASCEND
+std::optional<int64_t> constantInteger(Value value) {
+  auto constant = value.getDefiningOp<arith::ConstantOp>();
+  if (constant)
+    if (auto attr = dyn_cast<IntegerAttr>(constant.getValue()))
+      return attr.getInt();
+  return std::nullopt;
+}
+
+bool isMatrixInputPayload(Value words) {
+  auto bitcast = words.getDefiningOp<arith::BitcastOp>();
+  if (!bitcast || !isa<Float32Type>(getElementType(bitcast.getIn().getType())))
+    return false;
+  auto reshape = bitcast.getIn().getDefiningOp<tensor::ReshapeOp>();
+  if (!reshape)
+    return false;
+  Value input = reshape.getSource();
+  return llvm::any_of(input.getUsers(), [input](Operation *user) {
+    return user->getName().getStringRef() == "linalg.matmul" &&
+           user->getNumOperands() >= 2 &&
+           (user->getOperand(0) == input || user->getOperand(1) == input);
+  });
+}
+
+// On CANN the scalar extraction loop can miscompile a view of a matmul input
+// that is also used by the matrix engine. Rebuild the exact contiguous copy
+// when lane order, the uniform mask, and the debugger destination all match.
+bool simplifyMatrixInputPayload(OpBuilder &builder, scf::ForOp loop) {
+  if (!loop->hasAttr("ExtractedLoadOrStore") || loop.getNumResults() != 0 ||
+      constantInteger(loop.getLowerBound()) != 0 ||
+      constantInteger(loop.getStep()) != 1)
+    return false;
+  auto &body = loop.getBody()->getOperations();
+  if (body.size() != 6)
+    return false;
+  auto next = body.begin();
+  auto lane = dyn_cast<tensor::ExtractOp>(&*next++);
+  auto add = dyn_cast<arith::AddIOp>(&*next++);
+  auto index = dyn_cast<arith::IndexCastOp>(&*next++);
+  auto word = dyn_cast<tensor::ExtractOp>(&*next++);
+  auto gate = dyn_cast<scf::IfOp>(&*next++);
+  if (!lane || !add || !index || !word || !gate || gate.getNumResults() != 0 ||
+      !gate.getElseRegion().empty() ||
+      lane.getIndices() != ValueRange{loop.getInductionVar()} ||
+      word.getIndices() != ValueRange{loop.getInductionVar()} ||
+      add.getRhs() != lane.getResult() || add.getLhs() == lane.getResult() ||
+      index.getIn() != add.getResult() ||
+      !isMatrixInputPayload(word.getTensor()))
+    return false;
+
+  auto wordsType = dyn_cast<RankedTensorType>(word.getTensor().getType());
+  auto size = wordsType && wordsType.getRank() == 1 ? wordsType.getDimSize(0)
+                                                    : ShapedType::kDynamic;
+  auto bound = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
+  if (ShapedType::isDynamic(size) || !bound ||
+      constantInteger(bound.getRhs()) != size)
+    return false;
+  auto maskedSize = bound.getLhs().getDefiningOp<arith::MulIOp>();
+  if (!maskedSize || constantInteger(maskedSize.getRhs()) != size)
+    return false;
+  auto maskCast = maskedSize.getLhs().getDefiningOp<arith::IndexCastUIOp>();
+  auto extension = lane.getTensor().getDefiningOp<arith::ExtUIOp>();
+  if (!maskCast || maskCast.getIn() != gate.getCondition() || !extension)
+    return false;
+  Operation *range = extension.getIn().getDefiningOp();
+  if (!range || !range->hasAttr("tt.from_make_range"))
+    return false;
+  auto start = range->getAttrOfType<IntegerAttr>("tt.make_range_offset");
+  auto count = range->getAttrOfType<IntegerAttr>("tt.make_range_size");
+  if (!start || !count || start.getInt() != 0 || count.getInt() != size)
+    return false;
+
+  auto &stores = gate.thenBlock()->getOperations();
+  if (stores.size() != 4)
+    return false;
+  auto cast = dyn_cast<memref::ReinterpretCastOp>(&stores.front());
+  auto store = dyn_cast<memref::StoreOp>(
+      gate.thenBlock()->getTerminator()->getPrevNode());
+  if (!cast || !store || !isSingleElementI32MemRef(cast.getType()) ||
+      !isDebugHiddenArgMemref(cast.getSource()) ||
+      cast.getOffsets() != ValueRange{index.getResult()} ||
+      store.getMemRef() != cast.getResult() ||
+      store.getValue() != word.getResult() || store.getIndices().size() != 1 ||
+      constantInteger(store.getIndices().front()) != 0)
+    return false;
+
+  Location loc = loop.getLoc();
+  builder.setInsertionPoint(loop);
+  auto vectorType = MemRefType::get(
+      {size}, builder.getI32Type(),
+      StridedLayoutAttr::get(builder.getContext(), ShapedType::kDynamic, {1}),
+      cast.getType().getMemorySpace());
+  builder.create<scf::IfOp>(
+      loc, gate.getCondition(), [&](OpBuilder &nested, Location thenLoc) {
+        Value offset = nested.create<arith::IndexCastOp>(
+            thenLoc, nested.getIndexType(), add.getLhs());
+        auto destination = nested.create<memref::ReinterpretCastOp>(
+            thenLoc, vectorType, cast.getSource(), offset,
+            ArrayRef<OpFoldResult>{nested.getIndexAttr(size)},
+            ArrayRef<OpFoldResult>{nested.getIndexAttr(1)});
+        OperationState copy(thenLoc, kMaterializeInDestinationOpName);
+        copy.addOperands({word.getTensor(), destination.getResult()});
+        copy.addAttribute("writable", nested.getUnitAttr());
+        nested.create(copy);
+        nested.create<scf::YieldOp>(thenLoc);
+      });
+  loop.erase();
+  return true;
+}
+#endif
+
 struct SimplifyRecordMemrefWritesPass
     : public PassWrapper<SimplifyRecordMemrefWritesPass,
                          OperationPass<ModuleOp>> {
@@ -3709,6 +4423,12 @@ struct SimplifyRecordMemrefWritesPass
       if (name == kTensorInsertOpName || name == kLinalgFillOpName)
         op->erase();
     }
+#ifdef FLAGPRISM_BACKEND_ASCEND
+    SmallVector<scf::ForOp> loops;
+    module.walk([&](scf::ForOp loop) { loops.push_back(loop); });
+    for (scf::ForOp loop : loops)
+      simplifyMatrixInputPayload(builder, loop);
+#endif
   }
 
   StringRef getArgument() const final {
@@ -3756,6 +4476,45 @@ struct InsertInstrumentationPass
         module->getAttrOfType<StringAttr>(kAttrTimelineBackend);
     const StringRef timelineBackend =
         timelineBackendAttr ? timelineBackendAttr.getValue() : StringRef();
+    llvm::DenseSet<uint32_t> selectedSites;
+    llvm::DenseSet<uint32_t> matchedSites;
+    if (auto sites = module->getAttrOfType<ArrayAttr>(kAttrSelectedSites)) {
+      for (Attribute site : sites) {
+        auto value = dyn_cast<IntegerAttr>(site);
+        if (!value || value.getInt() <= 0 ||
+            value.getInt() > std::numeric_limits<int32_t>::max()) {
+          module.emitError("dynamic timeline sites must be positive int32 "
+                           "static operation IDs");
+          signalPassFailure();
+          return;
+        }
+        selectedSites.insert(static_cast<uint32_t>(value.getInt()));
+      }
+      if (selectedSites.empty()) {
+        module.emitError("dynamic timeline site selection cannot be empty");
+        signalPassFailure();
+        return;
+      }
+    }
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+    if (isDynamicTimeline(module)) {
+      bool optionsValid = timelineEnabled && timelineOnly;
+      for (StringRef name :
+           {kAttrSelectedProgram, kAttrSelectedActor, kAttrSampleEvery}) {
+        auto attr = module->getAttrOfType<IntegerAttr>(name);
+        if (attr &&
+            (attr.getInt() < 0 || static_cast<uint64_t>(attr.getInt()) >
+                                      std::numeric_limits<uint32_t>::max()))
+          optionsValid = false;
+      }
+      if (!optionsValid || dynamicOption(module, kAttrSampleEvery, 1) == 0) {
+        module.emitError("GCU dynamic trace requires timeline-only mode and "
+                         "uint32 selection/sampling options");
+        signalPassFailure();
+        return;
+      }
+    }
+#endif
     auto disableL2NormAttr =
         module->getAttrOfType<BoolAttr>("flagtree.debug.disable_l2_norm");
     const bool disableL2Norm =
@@ -3881,7 +4640,12 @@ struct InsertInstrumentationPass
       }
       const bool hasFullValueRef = valueDump.has_value();
       const bool hasFullAddressRef = addressDump.has_value();
-      const bool hasTimeline = timelineEnabled && shouldEmitTimeline(op);
+      const uint32_t staticSite = static_cast<uint32_t>(opIdAttr.getInt());
+      const bool hasTimeline =
+          timelineEnabled && shouldEmitTimeline(op) &&
+          (selectedSites.empty() || selectedSites.contains(staticSite));
+      if (hasTimeline && !selectedSites.empty())
+        matchedSites.insert(staticSite);
       const bool hasPrimaryRecords = hasSummary || hasMemoryEvent ||
                                      hasFullValueRef || hasFullAddressRef ||
                                      hasTimeline;
@@ -3933,6 +4697,15 @@ struct InsertInstrumentationPass
       }
     });
 
+    if (matchedSites.size() != selectedSites.size()) {
+      constexpr StringLiteral message = "requested dynamic timeline site does "
+                                        "not exist or is not instrumentable";
+      module->setAttr("flagtree.debug.dynamic_site_error",
+                      builder.getStringAttr(message));
+      module.emitError(message);
+      signalPassFailure();
+      return;
+    }
     if (level2Failure) {
       signalPassFailure();
       return;
@@ -3941,6 +4714,47 @@ struct InsertInstrumentationPass
     if (!anyInstrumented)
       return;
 
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+    if (module->hasAttr(kAttrCensus)) {
+      auto sites = module->getAttrOfType<ArrayAttr>(kAttrSelectedSites);
+      uint32_t workItems = dynamicOption(
+          module, "flagtree.debug.dynamic_publication_work_items", 0);
+      if (!enableHiddenArgAbi || !timelineOnly || !sites || sites.empty() ||
+          workItems == 0 || workItems > 32) {
+        module.emitError("GCU census requires hidden ABI, selected sites and "
+                         "actual work-item configuration");
+        signalPassFailure();
+        return;
+      }
+      module->setAttr(kAttrInstrumentationInserted, builder.getBoolAttr(true));
+      module->setAttr(kAttrRecordsPerInstance,
+                      builder.getI32IntegerAttr(sites.size()));
+      module->setAttr(kAttrRecordSize, builder.getI32IntegerAttr(kRecordBytes));
+      module->setAttr(kAttrRecordLayout,
+                      builder.getStringAttr("gcu_site_census_v1"));
+      OpBuilder censusBuilder(module.getContext());
+      llvm::DenseSet<Operation *> prepared;
+      for (const auto &target : targets) {
+        if (!target.hasTimeline)
+          continue;
+        auto func = parentFunction(target.op);
+        if (prepared.insert(func.getOperation()).second &&
+            failed(ensureHiddenDebugArgument(func, builder, true))) {
+          signalPassFailure();
+          return;
+        }
+        uint32_t column = 0;
+        for (auto site : sites) {
+          if (cast<IntegerAttr>(site).getInt() == target.opId)
+            break;
+          ++column;
+        }
+        emitCensusStore(censusBuilder, target.op, hiddenDebugArgument(func),
+                        column, sites.size(), workItems);
+      }
+      return;
+    }
+#endif
     int32_t recordsPerInstance = 0;
     OpBuilder opBuilder(module.getContext());
     llvm::SmallVector<RecordPlanEntry> recordPlan;
@@ -3977,7 +4791,13 @@ struct InsertInstrumentationPass
     if (!recordPlan.empty()) {
       module->setAttr(
           kAttrRecordLayout,
-          builder.getStringAttr(kRecordLayoutDeterministicCompactV1));
+          builder.getStringAttr(
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+              isFirstLastTimeline(module) ? kRecordLayoutFirstLastTimeline
+              : isDynamicTimeline(module) ? kRecordLayoutDynamicTimeline
+                                          :
+#endif
+                                          kRecordLayoutDeterministicCompactV1));
       module->setAttr(
           kAttrRecordPlan,
           builder.getStringAttr(serializeRecordPlanToJson(recordPlan)));
@@ -4036,6 +4856,18 @@ void setDebugHiddenArgAbiEnabled(ModuleOp module, bool enabled) {
   module->setAttr(kAttrHiddenArgAbiEnabled, builder.getBoolAttr(enabled));
 }
 
+void setDebugCensusEnabled(ModuleOp module, bool enabled) {
+#ifdef FLAGPRISM_BACKEND_ENFLAME
+  if (enabled)
+    module->setAttr(kAttrCensus, UnitAttr::get(module.getContext()));
+  else
+    module->removeAttr(kAttrCensus);
+#else
+  (void)module;
+  (void)enabled;
+#endif
+}
+
 void setDebugAddrLevel(ModuleOp module, int32_t addrLevel) {
   Builder builder(module.getContext());
   int32_t normalized = std::clamp<int32_t>(addrLevel, 0, 2);
@@ -4045,6 +4877,101 @@ void setDebugAddrLevel(ModuleOp module, int32_t addrLevel) {
 void setDebugTimelineEnabled(ModuleOp module, bool enabled) {
   Builder builder(module.getContext());
   module->setAttr(kAttrTimelineEnabled, builder.getBoolAttr(enabled));
+}
+
+llvm::Error setDebugDynamicTimelineOptions(ModuleOp module, uint32_t program,
+                                           uint32_t actor,
+                                           uint32_t sampleEvery) {
+  if (program > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "GCU selected program must fit signed 32-bit indexing");
+  if (sampleEvery == 0)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "dynamic timeline sample_every must be positive");
+  if (actor != 0)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "GCU dynamic timeline currently selects work-item 0 only");
+#ifndef FLAGPRISM_BACKEND_ENFLAME
+  return llvm::createStringError(
+      llvm::inconvertibleErrorCode(),
+      "selected dynamic timeline currently requires Enflame");
+#else
+  OpBuilder builder(module.getContext());
+  module->setAttr(kAttrDynamicTimeline, builder.getBoolAttr(true));
+  module->setAttr(kAttrSelectedProgram, builder.getI64IntegerAttr(program));
+  module->setAttr(kAttrSelectedActor, builder.getI64IntegerAttr(actor));
+  module->setAttr(kAttrSampleEvery, builder.getI64IntegerAttr(sampleEvery));
+  return llvm::Error::success();
+#endif
+}
+
+llvm::Error setDebugDynamicTimelineFirstLastOptions(ModuleOp module,
+                                                    uint32_t actor,
+                                                    uint32_t sampleEvery,
+                                                    uint32_t capacity) {
+  if (!capacity || capacity > 16384)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "GCU first/last capacity must be in [1,16384]");
+  if (auto error =
+          setDebugDynamicTimelineOptions(module, 0, actor, sampleEvery))
+    return error;
+  OpBuilder builder(module.getContext());
+  module->setAttr(kAttrFirstLastTimeline, builder.getBoolAttr(true));
+  module->setAttr(
+      kAttrTimelineSlotBytes,
+      builder.getI32IntegerAttr(kRingHeaderBytes + capacity * kRecordBytes));
+  return llvm::Error::success();
+}
+
+llvm::Error setDebugDynamicPublicationWorkItems(ModuleOp module,
+                                                uint32_t workItems) {
+#ifndef FLAGPRISM_BACKEND_ENFLAME
+  return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                 "GCU vector publication requires Enflame");
+#else
+  if ((!isDynamicTimeline(module) && !module->hasAttr(kAttrCensus)) ||
+      !workItems || workItems > 32 || (workItems & (workItems - 1)))
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "GCU vector publication requires dynamic timeline and actual "
+        "power-of-two work-items in [1,32]");
+  OpBuilder builder(module.getContext());
+  module->setAttr("flagtree.debug.dynamic_publication_work_items",
+                  builder.getI32IntegerAttr(workItems));
+  return llvm::Error::success();
+#endif
+}
+
+llvm::Error setDebugDynamicTimelineSites(ModuleOp module,
+                                         const std::vector<uint32_t> &sites) {
+#ifndef FLAGPRISM_BACKEND_ENFLAME
+  return llvm::createStringError(
+      llvm::inconvertibleErrorCode(),
+      "selected dynamic timeline currently requires Enflame");
+#else
+  if (sites.empty())
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "dynamic timeline site selection cannot be empty");
+  Builder builder(module.getContext());
+  SmallVector<Attribute> values;
+  llvm::DenseSet<uint32_t> unique;
+  for (uint32_t site : sites) {
+    if (site == 0 ||
+        site > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        !unique.insert(site).second)
+      return llvm::createStringError(
+          llvm::inconvertibleErrorCode(),
+          "dynamic timeline sites must be unique positive int32 static IDs");
+    values.push_back(builder.getI32IntegerAttr(site));
+  }
+  module->setAttr(kAttrSelectedSites, builder.getArrayAttr(values));
+  return llvm::Error::success();
+#endif
 }
 
 void setDebugTimelineOnly(ModuleOp module, bool enabled) {
@@ -4095,6 +5022,66 @@ std::string getDebugFullDumpPlanJson(ModuleOp module) {
   if (auto attr = module->getAttrOfType<StringAttr>(kAttrFullDumpPlan))
     return attr.getValue().str();
   return "[]";
+}
+
+llvm::Expected<uint32_t> prepareLateObservationAbi(ModuleOp module) {
+  SmallVector<FunctionOpInterface> entries;
+  module.walk([&](FunctionOpInterface function) {
+    if (function->getName().getStringRef() != "tt.func" ||
+        function.isExternal())
+      return;
+    if (SymbolTable::getSymbolVisibility(function.getOperation()) ==
+        SymbolTable::Visibility::Public)
+      entries.push_back(function);
+  });
+  if (entries.size() != 1)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "late observation ABI requires one public Triton entry function");
+  auto function = entries.front();
+  if (module->hasAttr(kAttrInstrumentationInserted) ||
+      function->hasAttr(kAttrInstrumentationInserted))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "late observation ABI must be prepared "
+                                   "before snapshot instrumentation");
+  if (function->hasAttr(kAttrHiddenArgIndex)) {
+    auto index = function->getAttrOfType<IntegerAttr>(kAttrHiddenArgIndex);
+    if (!index || index.getInt() < 0 ||
+        static_cast<uint64_t>(index.getInt()) >= function.getNumArguments() ||
+        static_cast<uint64_t>(index.getInt()) + 1 != function.getNumArguments())
+      return llvm::createStringError(
+          llvm::inconvertibleErrorCode(),
+          "late observation hidden formal identity is invalid");
+    const auto argumentIndex = static_cast<unsigned>(index.getInt());
+    auto pointer = dyn_cast<triton::PointerType>(
+        function.getArgument(argumentIndex).getType());
+    auto role = dyn_cast_or_null<StringAttr>(
+        function.getArgAttr(argumentIndex, kAttrHiddenArg));
+    if (!pointer || pointer.getAddressSpace() != 1 ||
+        !pointer.getPointeeType().isInteger(32) || !role ||
+        role.getValue() != kHiddenArgName)
+      return llvm::createStringError(
+          llvm::inconvertibleErrorCode(),
+          "late observation hidden formal role/type is invalid");
+  }
+  Builder builder(module.getContext());
+  if (failed(ensureHiddenDebugArgument(function, builder, true)))
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "failed to append late observation control pointer");
+  annotateFunction(function, builder);
+  module->setAttr(kAttrHiddenArgAbiEnabled, builder.getBoolAttr(true));
+  module->setAttr(kAttrRecordLayout,
+                  builder.getStringAttr("ascend_actor_dynamic_v1"));
+  module->setAttr(kAttrRecordSize, builder.getI32IntegerAttr(64));
+  module->setAttr(kAttrRecordsPerInstance, builder.getI32IntegerAttr(0));
+  eraseDebugCollectMarkers(module);
+  auto argument = function->getAttrOfType<IntegerAttr>(kAttrHiddenArgIndex);
+  if (!argument)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "late observation control pointer identity missing");
+  return static_cast<uint32_t>(argument.getInt());
 }
 
 void registerFlagTreeDebuggerInstrumentationPasses() {

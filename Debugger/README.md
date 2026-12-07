@@ -5,13 +5,7 @@
 FlagPrism Debugger 用于观察 Triton kernel 内部的数值、内存访问和 operation
 执行状态。它将编译期静态 metadata 与 device 运行期记录关联，导出 Triton
 语句级报告、IR op 级报告和 level 2 NumPy artifact，用于定位数值异常、异常
-访存和 kernel 内部数据流问题。当前动态采集和 hidden-argument launch 路径已在
-Ascend/CANN9、Tianshu/CoreX 4.4 LLVM 22、MUSA/mthreads 4.3.5 与 NVIDIA CUDA
-后端验证；其他后端的接入边界见
-[Backend Support](#backend-support)。
-
-The MUSA/mthreads 4.3.5 path has also been validated for dynamic collection and
-hidden-argument launches.
+访存和 kernel 内部数据流问题。各后端能实际回读的内容见[后端支持](#backend-support)。
 
 ## Public API
 
@@ -45,8 +39,8 @@ Debugger 位于 `third_party/FlagPrism/Debugger`，由 FlagTree 主工程统一
 
 ```bash
 cd /path/to/FlagTree
-git submodule update --init --recursive
-
+# 使用带昇腾编译和启动接口的 FlagTree 分支，示例假设两个仓库相邻。
+export FLAGPRISM_SOURCE_DIR="$(realpath ../FlagPrism)"
 export FLAGTREE_BACKEND=ascend
 export TRITON_BUILD_FLAGPRISM=ON
 export MAX_JOBS=16
@@ -438,31 +432,24 @@ export TRITON_ASCEND_ARCH=Ascend910B4
 
 ## Backend Support
 
-<!-- FlagPrism：document the dedicated MACA runtime rather than CUDA compatibility. -->
-MetaX/MACA now uses TTIR instrumentation, the hidden control pointer and native
-MACA device transfers for L1 summaries and L2 tensor/address artifacts.
-Device instruction timeline is not enabled. See [MetaX setup and validation](../docs/metax.md).
-<!-- FlagPrism end -->
+L1 导出设备采集的数值摘要，L2 还可回读受支持的完整张量。完整 lane 地址另受指针和 mask 形态限制。只有编译器在 kernel metadata 中设置 `debug_launch_hidden_arg=True` 时，启动器才会传入调试缓冲区指针。
 
-| Capability | Current status |
+| 后端 | 运行与读回 |
 | --- | --- |
-| Host/component integration | Host API 2.x 与 capability 协商，不按 FlagTree 3.5/3.6 版本号硬编码 |
-| Statement annotation and static metadata | 通过通用 compiler/frontend callback 接入 |
-| Summary/full-value instrumentation | 依赖目标后端可 lowering 的 TTIR operation |
-| Hidden control pointer and post-kernel export | 当前接入并验证 Ascend/CANN9、Tianshu/CoreX 4.4 LLVM 22、MUSA/mthreads 4.3.5 与 NVIDIA CUDA |
-| NVIDIA CUDA runtime collection | CUDA hidden argument、exact-stream transfer、summary/full dump、device timeline 和 level 1 collection 已接入；level 2 依赖编译期可合法 lowering 的 tensor/pointer pattern |
-| CUDA/HIP runtime collection | NVIDIA CUDA 已通过上行专用路径接入；其他 CUDA/HIP-compatible 后端仍保持未启用 |
-| MUSA/mthreads runtime collection | Compiler/launcher integration, MUSA transfer, stream synchronization, summaries, address summaries, and level 2 value/address dumps are connected and validated on MUSA 4.3.5 hardware |
-| Tianshu/CoreX runtime collection | 复用协议和 hidden pointer；通过 CUDA-compatible driver API 动态加载 CoreX transfer，实现 summary/memory/full dump；device-cycle timeline 暂未启用 |
+| NVIDIA CUDA | 支持 L1 和 L2，按启动流回读。 |
+| [昇腾 CANN](../Profiler/docs/ascend.md) | 支持 L1 和 L2。完整值需要配套的昇腾启动器，部分算子受 CANN 版本和 lowering 限制。 |
+| [海光 HCU](../docs/hcu.md) | 通过 DTK HIP 回读 L1 摘要和 L2 张量或地址。 |
+| [沐曦 MACA](../docs/metax.md) | 通过 MACA 在启动流上回读 L1 摘要和 L2 张量或地址。 |
+| [燧原 GCU300](../docs/enflame.md) | 通过 GCU 启动器和 TOPS 回读 L1 与 L2。 |
+| 摩尔线程 MUSA、天数 CoreX | 各自的设备传输接口支持 L1 摘要和 L2 完整值，受支持的指针形态可导出地址。 |
+| AMD MI300X | L1、L2 通过编译预检。当前 HIP 启动器没有接入 Debugger 控制指针，设备值回读尚未验证。 |
 
-When the Debugger is active, a hidden control pointer is appended only to
-Ascend/CANN, Tianshu/CoreX, MUSA/mthreads, MetaX/MACA, or NVIDIA CUDA kernels whose metadata
-explicitly sets `debug_launch_hidden_arg=True`. Unsupported backends never
-change their kernel launch ABI because of the global Debugger state.
+要分析源码对应的执行时间，请使用 [Profiler Detail](../Profiler/README.md#capture-and-read-a-kernel-timeline)。
 
 ## Current Limitations
 
 - summary 插桩主要依赖通用 TTIR arithmetic/reduce/store。
+- 昇腾和燧原的 L1 摘要在设备上计算。L2 已采集完整张量时，在主机上用回传值计算摘要。
 - memory address 采集使用 Debugger 专用
   `flagtree_debug.capture_memory_address` operation，需要后端提供 lowering。
 - The CANN9, Tianshu/CoreX 4.4 LLVM 22, MUSA/mthreads 4.3.5, and NVIDIA CUDA paths

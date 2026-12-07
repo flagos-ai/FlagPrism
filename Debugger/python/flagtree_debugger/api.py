@@ -21,6 +21,9 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 class PreparedKernelLaunch:
     kernel_args: tuple[int, ...] = ()
     finalize: Optional[Callable[[Optional[BaseException]], None]] = None
+    # Legacy advanced exporters need their historical launch completion wait.
+    # A deferred collector owns its own completion proof and must opt out.
+    synchronize: bool = True
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,7 @@ class DebuggerConfig:
     timeline_enabled: bool = False
     export_mode: str = "POST_KERNEL_EXPORT"
     record_capacity: int = 1024
+    observation_request: dict | None = None
     export_on_error: bool = False
     output_dir: str | None = "/tmp/flagtree_debugger_manual"
     export_raw_records: bool = False
@@ -1313,20 +1317,222 @@ def _build_launch_metadata_dict(metadata: Any) -> dict[str, Any]:
     return launch_dict
 
 
+def _propagate_observation_clock(runtime_metadata, metadata_dict):
+    domain = metadata_dict.get("debug_clock_domain")
+    if domain:
+        runtime_metadata.setdefault(
+            "observation_clock", {
+                "domain": domain,
+                "scope": "instance_local",
+                "alignment": "unverified",
+                "tick_ns": None,
+                "wrap_bits": metadata_dict.get("debug_clock_bits"),
+                "source": "compiled_clock_primitive",
+            })
+
+
+def _ascend_selection_metadata(handoff, requested):
+    """Describe compiler selection only when every actual actor receipt agrees."""
+    result = {
+        "collection_scope":
+        "all_existing_wait_signal_and_loop_sites_of_selected_program",
+        "selection_stage":
+        "semantic_output_filter_after_capture",
+        "program_selection_stage":
+        "device_record_publication_predicate",
+        "semantic_selection_stage":
+        "semantic_output_filter_after_capture",
+        "program_selection_limit":
+        "counter_reads_may_execute_for_unselected_programs",
+    }
+    allowed = {
+        "issue", "wait_bracket", "control_checkpoint", "operation_checkpoint"
+    }
+    if not requested or not requested <= allowed or not isinstance(
+            handoff, dict):
+        return result
+    if handoff.get("phase") != "finished" or handoff.get("returncode") != 0:
+        return result
+    artifacts = handoff.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return result
+    classes = {
+        "existing_readiness_wait_source_control": "wait_bracket",
+        "signal_issue_source_control": "issue",
+        "loop_header_occurrence": "control_checkpoint",
+        "source_operation_checkpoint": "operation_checkpoint"
+    }
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            return result
+        manifest = artifact.get("metadata") or {}
+        job = artifact.get("driver_job") or {}
+        adapted = artifact.get("adapted") or {}
+        if not all(
+                isinstance(value, dict) for value in (manifest, job, adapted)):
+            return result
+        effective = manifest.get("effective_semantics")
+        if (manifest.get("semantic_selection_stage")
+                != "compile_time_before_timestamp_and_record"
+                or not isinstance(effective, list)
+                or len(effective) != len(requested)
+                or any(not isinstance(value, str) or value not in requested
+                       for value in effective)
+                or len(set(effective)) != len(effective)
+                or job.get("state") != "finished" or job.get("exit_code") != 0
+                or job.get("mode") != "selected_dynamic_trace"
+                or not handoff.get("compile_id")
+                or job.get("compile_id") != handoff["compile_id"]
+                or manifest.get("compile_id") != handoff["compile_id"]
+                or not isinstance(artifact.get("llir"), str)
+                or hashlib.sha256(artifact["llir"].encode()).hexdigest()
+                != artifact.get("sha256")
+                or manifest.get("module_sha256") != artifact.get("sha256")
+                or not isinstance(adapted.get("llir"), str)
+                or hashlib.sha256(adapted["llir"].encode()).hexdigest()
+                != adapted.get("sha256") or not any(
+                    item.get("pass_returncode") == 0
+                    and item.get("adapted_sha256") == adapted.get("sha256")
+                    for item in job.get("inputs", [])) or any(
+                        classes.get(site.get("semantics")) not in requested
+                        for site in manifest.get("dynamic_sites", []))):
+            return result
+    result.update(
+        collection_scope="requested_semantic_sites_of_selected_program",
+        semantic_selection_stage=
+        "compiler_semantic_site_selection_then_output_filter",
+        effective_semantics=sorted(requested),
+        semantic_selection_evidence_status="verified_actual_actor_manifests")
+    return result
+
+
+def _retain_failed_decode(exported_run, metadata_dict, error):
+    """Preserve the original bytes after finish released the device handle."""
+    import uuid
+
+    exported_run["capture_status"] = "decode_failed"
+    exported_run["decode_error"] = {
+        "type": type(error).__name__,
+        "message": str(error)
+    }
+    runtime = exported_run.setdefault("runtime_metadata", {})
+    runtime["capture_status"] = "decode_failed"
+    runtime.setdefault("capture_id", str(uuid.uuid4()))
+    exported_run.setdefault("debug_kernel_name", metadata_dict.get("name", ""))
+    # Partial decoder output must not become trusted observations.
+    exported_run["decoded"] = {}
+    exported_run["semantic_observations"] = []
+    _exported_runs.append(exported_run)
+    if _active_config.export_handler is not None:
+        try:
+            _active_config.export_handler(exported_run)
+        except BaseException as secondary:
+            exported_run["recovery_export_error"] = {
+                "type": type(secondary).__name__,
+                "message": str(secondary)
+            }
+            if callable(getattr(error, "add_note", None)):
+                error.add_note("Failed-capture export handler also failed: " +
+                               str(secondary))
+
+
 def _default_launch_prepare_hook(
         metadata: Any, stream: int, launch_metadata: Any,
         kernel_args: Sequence[Any]) -> PreparedKernelLaunch:
-    launch_metadata = _materialize_launch_metadata(launch_metadata)
     metadata_dict = _build_launch_metadata_dict(metadata)
+    if metadata_dict.get("debug_record_layout") == "ascend_source_timeline_v1":
+        # This protocol has compact program slots and independent actor headers.
+        # Never allocate it with the historical full-grid debugger layout.
+        raise RuntimeError(
+            "Ascend source timeline requires its dedicated collector; "
+            "the legacy debugger allocator cannot launch this protocol")
+    backend = metadata_dict.get("debug_backend_name",
+                                metadata_dict.get("backend_name"))
+    if metadata_dict.get("debug_record_layout") in {
+            "ascend_actor_dynamic_v1", "ascend_source_census_v1",
+            "ascend_source_census_v2", "ascend_source_census_v3"
+    }:
+        backend = "ascend"
+    from .graph_guard import require_eager
+    require_eager(backend, stream=stream)
+    launch_identity_object = (
+        launch_metadata.get("_flagprism_launch_identity_object") if isinstance(
+            launch_metadata, dict) else launch_metadata)
+    if isinstance(launch_metadata, dict):
+        launch_metadata = {
+            key: value
+            for key, value in launch_metadata.items()
+            if key != "_flagprism_launch_identity_object"
+        }
+    launch_metadata = _materialize_launch_metadata(launch_metadata)
+    if metadata_dict.get("debug_record_layout") in {
+            "ascend_actor_dynamic_v1", "ascend_source_census_v1",
+            "ascend_source_census_v2", "ascend_source_census_v3"
+    }:
+        handoff = metadata_dict.get("flagprism_ascend_handoff") or {}
+        if handoff.get("phase") != "finished" or not handoff.get("artifacts"):
+            raise RuntimeError(
+                "Ascend dynamic observations require a verified compiler.driver.v1 late-pass handoff; rebuild the compiler integration"
+            )
     runtime_metadata = _infer_runtime_metadata(metadata, kernel_args)
+    _propagate_observation_clock(runtime_metadata, metadata_dict)
     if _active_config.runtime_metadata_builder is not None:
         built_runtime_metadata = _active_config.runtime_metadata_builder(
             metadata, launch_metadata, kernel_args)
         if built_runtime_metadata is not None:
             runtime_metadata.update(dict(built_runtime_metadata))
     grid = _normalize_launch_grid(launch_metadata)
-    if grid is not None:
+    if metadata_dict.get("debug_record_layout") in {
+            "gcu_first_last_timeline_v2", "gcu_execution_timeline_v3",
+            "gcu_execution_phase_v4", "gcu_execution_phase_v5",
+            "gcu_site_census_v1", "ascend_source_census_v1",
+            "ascend_source_census_v2", "ascend_source_census_v3"
+    }:
+        if grid is None:
+            raise ValueError("Source census requires the actual launch grid")
+        if "grid" in runtime_metadata:
+            supplied = runtime_metadata["grid"]
+            if (not isinstance(supplied,
+                               (tuple, list)) or not 1 <= len(supplied) <= 3
+                    or _normalize_launch_grid({"grid": supplied}) != grid):
+                raise ValueError(
+                    "Source census runtime grid contradicts actual launch")
+        runtime_metadata["grid"] = grid
+    elif grid is not None:
         runtime_metadata.setdefault("grid", grid)
+    if metadata_dict.get("debug_record_layout") == "gcu_site_census_v1":
+        compiled_stride = metadata_dict.get("debug_records_per_instance")
+        runtime_stride = runtime_metadata.get("records_per_instance",
+                                              compiled_stride)
+        if (runtime_metadata.get("record_layout", "gcu_site_census_v1")
+                != "gcu_site_census_v1" or type(compiled_stride) is not int
+                or not 1 <= compiled_stride <= 128
+                or type(runtime_stride) is not int
+                or runtime_stride != compiled_stride):
+            raise ValueError(
+                "GCU census runtime builder contradicts actual compiler layout/stride"
+            )
+    if metadata_dict.get("debug_record_layout") in {
+            "ascend_source_census_v1", "ascend_source_census_v2",
+            "ascend_source_census_v3"
+    }:
+        from flagtree.profiler.ascend_census import plan_layout
+        version = metadata_dict["debug_census_version"]
+        columns = metadata_dict.get(
+            "debug_census_columns") if version >= 2 else 128
+        plan_layout(grid,
+                    max_cells=metadata_dict["debug_max_census_cells"],
+                    max_bytes=metadata_dict["debug_max_census_bytes"],
+                    version=version,
+                    site_count=columns)
+        if (runtime_metadata.get("record_layout",
+                                 metadata_dict["debug_record_layout"])
+                != metadata_dict["debug_record_layout"]
+                or runtime_metadata.get("records_per_instance",
+                                        3 * columns) != 3 * columns):
+            raise ValueError(
+                "Ascend census runtime builder contradicts actual compiler layout/stride"
+            )
     records_per_instance = metadata_dict.get("debug_records_per_instance")
     if records_per_instance is not None:
         runtime_metadata.setdefault("records_per_instance",
@@ -1357,6 +1563,16 @@ def _default_launch_prepare_hook(
         exported_run = handle.finish()
         exported_runtime_metadata = dict(
             exported_run.get("runtime_metadata", {}))
+        if "observation_clock" in runtime_metadata:
+            exported_runtime_metadata.setdefault(
+                "observation_clock", runtime_metadata["observation_clock"])
+        identity = getattr(launch_identity_object,
+                           "_flagprism_invocation_identity", None)
+        if identity and identity.get("status") != "rejected_before_launch":
+            exported_runtime_metadata["profiler_invocation_id"] = identity[
+                "invocation_id"]
+            exported_runtime_metadata["profiler_association_evidence"] = dict(
+                identity)
         exported_runtime_metadata.setdefault("host_start_time_ns",
                                              host_start_time_ns)
         exported_runtime_metadata.setdefault("host_end_time_ns",
@@ -1366,7 +1582,100 @@ def _default_launch_prepare_hook(
             max(0, host_end_time_ns - host_start_time_ns),
         )
         exported_run["runtime_metadata"] = exported_runtime_metadata
-        exported_run = _finalize_exported_run(exported_run, metadata_dict)
+        try:
+            if metadata_dict.get(
+                    "debug_record_layout") == "gcu_site_census_v1":
+                from .gcu_census import attach_export
+                exported_run = attach_export(exported_run, metadata_dict)
+            elif metadata_dict.get('debug_record_layout') in (
+                    'gcu_first_last_timeline_v2', 'gcu_execution_timeline_v3',
+                    'gcu_execution_phase_v4', 'gcu_execution_phase_v5'):
+                from flagtree.profiler.timeline_events_enflame import attach_enflame_timeline_export
+                exported_run = attach_enflame_timeline_export(
+                    exported_run, metadata_dict)
+            elif metadata_dict.get("debug_record_layout") in {
+                    "ascend_source_census_v1", "ascend_source_census_v2",
+                    "ascend_source_census_v3"
+            }:
+                import uuid
+                from flagtree.profiler.ascend_census import compiler_actor_views, decode_shared_census
+                capture_id = str(uuid.uuid4())
+                handoff = metadata_dict.get("flagprism_ascend_handoff") or {}
+                version = metadata_dict["debug_census_version"]
+                columns = metadata_dict.get(
+                    "debug_census_columns") if version >= 2 else 128
+                actors = compiler_actor_views(
+                    handoff,
+                    metadata_dict["debug_ascend_census_sites"],
+                    version=version,
+                    site_count=columns)
+                decoded = decode_shared_census(
+                    bytes(exported_run["raw_buffer"]),
+                    grid=exported_runtime_metadata["grid"],
+                    actors=actors,
+                    capture_id=capture_id,
+                    invocation_id=exported_runtime_metadata.get(
+                        "profiler_invocation_id"),
+                    binary_id=(identity or {}).get("binary_id")
+                    or metadata_dict.get("hash"),
+                    association_evidence=exported_runtime_metadata.get(
+                        "profiler_association_evidence"),
+                    max_cells=metadata_dict["debug_max_census_cells"],
+                    max_bytes=metadata_dict["debug_max_census_bytes"],
+                    version=version,
+                    site_count=columns)
+                decoded["actual_request"] = dict(
+                    metadata_dict["flagprism_ascend_observation_request"])
+                exported_run["semantic_observations"] = decoded.pop(
+                    "observations")
+                exported_runtime_metadata["ascend_source_census"] = decoded
+                exported_runtime_metadata["capture_id"] = capture_id
+                exported_run["decoded"] = {"records": [], "dropped": 0}
+            elif metadata_dict.get(
+                    "debug_record_layout") == "ascend_actor_dynamic_v1":
+                import uuid
+                from flagtree.profiler.observations_ascend import decode_dynamic64
+                capture_id = str(uuid.uuid4())
+                handoff = metadata_dict.get("flagprism_ascend_handoff") or {}
+                from flagtree.profiler.ascend_actor_binding import bind_compiler_sites
+                automatic = bool(
+                    (metadata_dict.get("flagprism_ascend_observation_request")
+                     or {}).get("automatic"))
+                sites = bind_compiler_sites(handoff, require_binding=automatic)
+                decoded = decode_dynamic64(
+                    exported_run["raw_buffer"],
+                    capacity=metadata_dict["flagprism_ascend_trace_capacity"],
+                    actor_slots=3,
+                    capture_id=capture_id,
+                    invocation_id=exported_runtime_metadata.get(
+                        "profiler_invocation_id"),
+                    association_evidence=exported_runtime_metadata.get(
+                        "profiler_association_evidence"),
+                    site_manifest=sites,
+                    require_actor_binding=automatic,
+                    expected_program=metadata_dict.get(
+                        'flagprism_ascend_trace_program'))
+                requested = set(
+                    (metadata_dict.get("flagprism_ascend_observation_request")
+                     or {}).get("semantics", []))
+                exported_run["semantic_observations"] = [
+                    event for event in decoded["observations"]
+                    if event["semantic"] in requested
+                ]
+                exported_run["decoded"] = {
+                    "actors": decoded["actors"],
+                    "records": [],
+                    "dropped": decoded["dropped"]
+                }
+                exported_runtime_metadata["capture_id"] = capture_id
+                exported_runtime_metadata.update(
+                    _ascend_selection_metadata(handoff, requested))
+            else:
+                exported_run = _finalize_exported_run(exported_run,
+                                                      metadata_dict)
+        except BaseException as decode_error:
+            _retain_failed_decode(exported_run, metadata_dict, decode_error)
+            raise
         _exported_runs.append(exported_run)
         if _active_config.export_handler is not None:
             _active_config.export_handler(exported_run)
@@ -1393,6 +1702,7 @@ def prepare_metadata_only_kernel_launch(
     metadata_dict = _build_launch_metadata_dict(metadata)
     runtime_metadata = _infer_runtime_metadata(metadata,
                                                tuple(kernel_args or ()))
+    _propagate_observation_clock(runtime_metadata, metadata_dict)
     if _active_config.runtime_metadata_builder is not None:
         built_runtime_metadata = _active_config.runtime_metadata_builder(
             metadata, launch_metadata, tuple(kernel_args or ()))
@@ -1449,7 +1759,7 @@ def is_active() -> bool:
 def current_compile_config() -> dict[str, Any]:
     if not _active_config.enabled:
         return {}
-    return {
+    result = {
         "debug_enabled": True,
         "debug_protocol_version": 2,
         "debug_record_level": int(_active_config.record_level),
@@ -1459,6 +1769,10 @@ def current_compile_config() -> dict[str, Any]:
         "debug_record_capacity": int(_active_config.record_capacity),
         "debug_timeline_enabled": bool(_active_config.timeline_enabled),
     }
+    if _active_config.observation_request is not None:
+        result["debug_observation_request"] = dict(
+            _active_config.observation_request)
+    return result
 
 
 def activate(
@@ -1470,6 +1784,7 @@ def activate(
     record_level: int | None = None,
     export_mode: Any = _USE_CURRENT_CONFIG,
     record_capacity: Any = _USE_CURRENT_CONFIG,
+    observation_request: dict | None = None,
     export_on_error: Any = _USE_CURRENT_CONFIG,
     output_dir: Any = _USE_CURRENT_OUTPUT_DIR,
     export_raw_records: Any = _USE_CURRENT_CONFIG,
@@ -1512,6 +1827,7 @@ def activate(
         timeline_enabled=effective_timeline,
         export_mode=effective_export_mode,
         record_capacity=effective_record_capacity,
+        observation_request=observation_request,
         export_on_error=effective_export_on_error,
         output_dir=get_output_dir(),
         export_raw_records=effective_export_raw_records,
@@ -1577,9 +1893,12 @@ def prepare_kernel_launch(
             "debugger launch prepare hook returned None for a debug-enabled "
             "kernel")
     if isinstance(prepared, PreparedKernelLaunch):
+        if type(prepared.synchronize) is not bool:
+            raise TypeError('Prepared launch synchronize must be boolean')
         return PreparedKernelLaunch(
             kernel_args=_normalize_kernel_args(prepared.kernel_args),
             finalize=prepared.finalize,
+            synchronize=prepared.synchronize,
         )
     return PreparedKernelLaunch(kernel_args=_normalize_kernel_args(prepared))
 
@@ -1602,8 +1921,15 @@ def launch_context(
 ):
     backend = str(backend or "unknown").lower()
     metadata_dict = _metadata_to_dict(metadata)
+    if (metadata_dict.get("debug_enabled")
+            or metadata_dict.get("debug_launch_hidden_arg")
+            or _active_config.enabled):
+        from .graph_guard import require_eager
+        require_eager(backend, stream=stream)
     runtime_launch_metadata = _materialize_launch_metadata(launch_metadata)
     runtime_launch_metadata = dict(runtime_launch_metadata or {})
+    runtime_launch_metadata[
+        "_flagprism_launch_identity_object"] = launch_metadata
     runtime_launch_metadata.setdefault("grid", tuple(int(dim) for dim in grid))
     has_hidden_arg = bool(metadata_dict.get("debug_launch_hidden_arg", False))
     prepare = prepare_kernel_launch if has_hidden_arg else prepare_metadata_only_kernel_launch
@@ -1623,7 +1949,7 @@ def launch_context(
                 f"instrumented {backend} kernel requires {expected} debugger hidden "
                 f"argument(s), but the debugger prepared {len(hidden_args)}")
         yield hidden_args
-        if has_hidden_arg:
+        if has_hidden_arg and (prepared is None or prepared.synchronize):
             if backend in {"ascend", "cann", "npu"}:
                 import torch_npu
 
@@ -1658,7 +1984,14 @@ def launch_context(
         launch_error = error
         raise
     finally:
-        finalize_prepared_launch(prepared, launch_error)
+        try:
+            finalize_prepared_launch(prepared, launch_error)
+        except BaseException as cleanup_error:
+            if launch_error is None:
+                raise
+            if callable(getattr(launch_error, "add_note", None)):
+                launch_error.add_note("Debugger launch cleanup also failed: " +
+                                      str(cleanup_error))
 
 
 def ascend_launch_context(

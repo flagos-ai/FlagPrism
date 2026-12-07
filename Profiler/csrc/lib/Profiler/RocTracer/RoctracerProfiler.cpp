@@ -89,8 +89,6 @@ bool isKernelActivity(const roctracer_record_t *activity) {
 
 std::shared_ptr<Metric>
 convertActivityToMetric(const roctracer_record_t *activity) {
-  if (!isKernelActivity(activity) || activity->begin_ns >= activity->end_ns)
-    return nullptr;
   return std::make_shared<KernelMetric>(
       static_cast<uint64_t>(activity->begin_ns),
       static_cast<uint64_t>(activity->end_ns), 1,
@@ -108,25 +106,14 @@ void processActivityKernel(
     return;
   auto correlationId = activity->correlation_id;
   auto [parentId, numInstances] = corrIdToExternId.at(correlationId);
-  if (!isGraph) {
+  // Untimed activities still consume a correlation entry, but cannot become
+  // kernel metrics. Keep a separate metric for each data sink.
+  if (activity->begin_ns < activity->end_ns) {
     for (auto *data : dataSet) {
-      auto scopeId = parentId;
-      if (isAPI)
-        scopeId = data->addOp(parentId, activity->kernel_name);
+      const auto scopeId = (isAPI || isGraph)
+                               ? data->addOp(parentId, activity->kernel_name)
+                               : parentId;
       data->addMetric(scopeId, convertActivityToMetric(activity));
-    }
-  } else {
-    // Graph kernels
-    // A single graph launch can trigger multiple kernels.
-    // Our solution is to construct the following maps:
-    // --- Application threads ---
-    // 1. Graph -> numKernels
-    // 2. GraphExec -> Graph
-    // --- Roctracer thread ---
-    // 3. corrId -> numKernels
-    for (auto *data : dataSet) {
-      auto externId = data->addOp(parentId, activity->kernel_name);
-      data->addMetric(externId, convertActivityToMetric(activity));
     }
   }
   --numInstances;

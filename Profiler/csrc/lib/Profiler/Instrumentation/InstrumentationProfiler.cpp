@@ -17,6 +17,7 @@
 #include <queue>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace proton {
 
@@ -36,7 +37,29 @@ void InstrumentationProfiler::doFlush() {
   // Flush the instrumentation profiler.
 }
 
+void InstrumentationProfiler::setObservationPrograms(
+    const std::vector<uint32_t> &programs) {
+  observationPrograms = programs;
+}
+
+void InstrumentationProfiler::setRawCaptureEnabled(bool enabled) {
+  rawCaptureEnabled = enabled;
+  rawHostBytes.clear();
+}
+
+std::vector<uint8_t>
+InstrumentationProfiler::takeRawHostBuffer(uint64_t functionId,
+                                           uint64_t streamId) {
+  if (!rawCaptureEnabled || rawFunctionId != functionId ||
+      rawStreamId != streamId || rawHostBytes.empty())
+    throw std::runtime_error(
+        "No raw instrumentation payload for this function/stream");
+  return std::exchange(rawHostBytes, {});
+}
+
 void InstrumentationProfiler::doStop() {
+  dataScopeIdMap.clear();
+  rawHostBytes.clear();
   // Stop the instrumentation profiler.
   // FIXME: Also we should ensure the context is valid before releasing the
   // memory
@@ -51,14 +74,16 @@ InstrumentationProfiler::setMode(const std::vector<std::string> &mode) {
   if (mode.empty()) {
     throw std::runtime_error("Mode cannot be empty");
   }
+  std::unique_ptr<Runtime> nextRuntime;
+  std::map<std::string, std::string> nextOptions;
 #if FLAGTREE_PROFILER_CUDA_RUNTIME
   if (toLower(mode[0]) == toLower(DeviceTraits<DeviceType::CUDA>::name)) {
-    runtime = std::make_unique<CudaRuntime>();
+    nextRuntime = std::make_unique<CudaRuntime>();
   } else
 #endif
 #if FLAGTREE_PROFILER_ROCTRACER_RUNTIME
       if (toLower(mode[0]) == toLower(DeviceTraits<DeviceType::HIP>::name)) {
-    runtime = std::make_unique<HipRuntime>();
+    nextRuntime = std::make_unique<HipRuntime>();
   } else
 #endif
   {
@@ -69,12 +94,14 @@ InstrumentationProfiler::setMode(const std::vector<std::string> &mode) {
     if (delimiterPos != std::string::npos) {
       std::string key = mode[i].substr(0, delimiterPos);
       std::string value = mode[i].substr(delimiterPos + 1);
-      modeOptions[key] = value;
+      nextOptions[key] = value;
     } else {
-      modeOptions[mode[i]] = "";
+      nextOptions[mode[i]] = "";
     }
   }
 
+  runtime.swap(nextRuntime);
+  modeOptions.swap(nextOptions);
   return this;
 }
 namespace {
@@ -118,6 +145,7 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
   config->totalUnits = functionMetadata.at(functionId).getNumWarps();
   config->numBlocks = bufferSize / config->scratchMemSize;
   config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
+  config->selectedBlocks = observationPrograms;
 
   // Check if the uidVec is valid
   for (auto uid : config->uidVec)
@@ -139,11 +167,11 @@ void InstrumentationProfiler::initFunctionMetadata(
     const std::vector<std::pair<size_t, std::string>> &scopeIdPairs,
     const std::vector<std::pair<size_t, size_t>> &scopeIdParentPairs,
     const std::string &metadataPath) {
-  if (functionScopeIdNames.count(functionId)) {
-    throw std::runtime_error(
-        "Duplicate function id: " + std::to_string(functionId) +
-        " for function " + functionName);
-  }
+  // Driver handles can be registered again from cached compilation or reused
+  // after module unload. This callback supplies the current emitted metadata.
+  functionScopeIdNames.erase(functionId);
+  functionScopeIdContexts.erase(functionId);
+  functionMetadata.erase(functionId);
   functionNames[functionId] = functionName;
   for (auto &pair : scopeIdPairs) {
     auto scopeId = pair.first;
@@ -189,8 +217,17 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
 void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                                                  uint64_t functionId,
                                                  uint8_t *buffer, size_t size) {
+  // An exit hook can fail in synchronization, parsing, or a data sink. Scope
+  // pointers belong to this launch only and must never survive into a new one.
+  struct ScopeCleanup {
+    std::map<Data *, size_t> &scopes;
+    ~ScopeCleanup() { scopes.clear(); }
+  } scopeCleanup{dataScopeIdMap};
+  rawHostBytes.clear();
   if (!buffer || !hostBuffer)
     return;
+  rawFunctionId = functionId;
+  rawStreamId = streamId;
 
   uint64_t device = runtime->getDevice();
   void *&priorityStream = deviceStreams[reinterpret_cast<void *>(device)];
@@ -241,6 +278,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
   runtime->processHostBuffer(
       hostBuffer, size, buffer, size, priorityStream,
       [&](uint8_t *bufferPtr, size_t size) {
+        if (rawCaptureEnabled)
+          rawHostBytes.insert(rawHostBytes.end(), bufferPtr, bufferPtr + size);
         ByteSpan byteSpan(bufferPtr, size);
         CircularLayoutParser parser(byteSpan, *circularLayoutConfig);
         parser.parse();
@@ -268,8 +307,6 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
           }
         }
       });
-
-  dataScopeIdMap.clear();
 }
 
 } // namespace proton

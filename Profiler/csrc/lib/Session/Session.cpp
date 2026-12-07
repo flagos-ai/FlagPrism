@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -386,16 +387,15 @@ bool parseBoolOption(const std::string &value) {
          normalized == "yes";
 }
 
-std::string makeTemporaryCannOutputRoot(size_t sessionId) {
-  auto now = std::chrono::system_clock::now().time_since_epoch().count();
-  auto name = "flagtree_profiler_cann_profile_" + std::to_string(now) + "_" +
-              std::to_string(sessionId);
-  std::error_code ec;
-  auto root = std::filesystem::temp_directory_path(ec);
-  if (ec) {
-    root = std::filesystem::path("/tmp");
-  }
-  return (root / name).string();
+std::string makeTemporaryCannOutputRoot(std::filesystem::path parent) {
+  std::filesystem::create_directories(parent);
+  auto pattern = (std::filesystem::canonical(parent) /
+                  "flagtree_profiler_cann_profile_XXXXXX")
+                     .string();
+  if (!mkdtemp(pattern.data()))
+    throw std::runtime_error(
+        "Could not create a private CANN output directory");
+  return pattern;
 }
 
 bool adapterOptionEnabled(const std::map<std::string, std::string> &options,
@@ -411,30 +411,35 @@ bool adapterOptionEnabled(const std::map<std::string, std::string> &options,
 }
 
 void isolateCannRuntimeOutputPath(VendorProfilePlan &plan, size_t sessionId) {
-  if (!adapterOptionEnabled(plan.requested.adapterOptions,
+  auto &options = plan.requested.adapterOptions;
+  options.erase("aclprof_output_root");
+  options.erase("aclprof_output_private_root");
+  if (!adapterOptionEnabled(options,
                             {"aclprof_runtime_enabled", "cann_aclprof_runtime"},
                             false)) {
     return;
   }
 
-  auto &options = plan.requested.adapterOptions;
   std::string pathKey = "aclprof_output_path";
   if (options.find(pathKey) == options.end() &&
       options.find("output_path") != options.end()) {
     pathKey = "output_path";
   }
 
-  bool useTemporaryRoot =
+  const bool useTemporaryRoot =
       adapterOptionEnabled(options, {"aclprof_output_path_temporary"}, false);
   auto rootIt = options.find(pathKey);
   std::string root = rootIt != options.end() ? rootIt->second : "";
-  if (trim(root).empty() && useTemporaryRoot) {
-    root = makeTemporaryCannOutputRoot(sessionId);
-  }
-  if (trim(root).empty()) {
+  if (useTemporaryRoot) {
+    root = makeTemporaryCannOutputRoot(
+        trim(root).empty() ? std::filesystem::temp_directory_path()
+                           : std::filesystem::path(root));
+    options["aclprof_output_private_root"] = "true";
+  } else if (trim(root).empty()) {
     root = "./flagtree_profiler_cann_profile";
   }
 
+  root = std::filesystem::absolute(root).lexically_normal().string();
   auto isolated = std::filesystem::path(root) /
                   ("flagtree_profiler_session_" + std::to_string(sessionId));
   options["aclprof_output_root"] = root;
@@ -452,21 +457,22 @@ void isolateCannRuntimeOutputPath(VendorProfilePlan &plan, size_t sessionId) {
 void cleanupTemporaryCannOutput(const VendorProfilePlan &plan,
                                 std::map<std::string, std::string> &config,
                                 std::vector<std::string> &degradeReasons) {
-  if (!adapterOptionEnabled(plan.requested.adapterOptions,
-                            {"aclprof_output_path_temporary"}, false)) {
+  const auto &options = plan.requested.adapterOptions;
+  if (!adapterOptionEnabled(options, {"aclprof_output_private_root"}, false)) {
     return;
   }
-  auto rootIt = plan.requested.adapterOptions.find("aclprof_output_root");
-  if (rootIt == plan.requested.adapterOptions.end() ||
-      trim(rootIt->second).empty()) {
-    return;
-  }
+  const std::filesystem::path root = options.at("aclprof_output_root");
+  const auto path = options.count("aclprof_output_path")
+                        ? options.at("aclprof_output_path")
+                        : options.at("output_path");
   std::error_code ec;
-  auto removed = std::filesystem::remove_all(rootIt->second, ec);
+  auto removed = std::filesystem::remove_all(path, ec);
+  if (!ec)
+    removed += std::filesystem::remove(root, ec);
   if (ec) {
     appendUnique(degradeReasons,
-                 {"Failed to remove temporary CANN profiler output '" +
-                  rootIt->second + "': " + ec.message()});
+                 {"Failed to remove temporary CANN profiler output '" + path +
+                  "': " + ec.message()});
     config["aclprof_output_cleanup"] = "failed";
   } else {
     config["aclprof_output_cleanup"] = "removed";
@@ -505,13 +511,20 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
       continue;
     }
     auto event = association.runtimeEvent;
+    const bool topspti = association.source.rfind("topspti_", 0) == 0;
+    // TOPSPTI can return geometry without device timestamps. Keep those
+    // records in the vendor artifact without inventing a timed interval.
+    if (topspti && (!event.startTimeNs || event.endTimeNs <= event.startTimeNs))
+      continue;
     // FlagPrism：API/copy/synchronization intervals belong only in the
     // timeline; inserting them as KernelMetric tree entries would inflate
     // kernel totals.
-    const bool runtimeOnly = (association.source.rfind("mcpti_", 0) == 0 &&
-                              association.source != "mcpti_activity") ||
-                             (association.source.rfind("hcu_", 0) == 0 &&
-                              association.source != "hcu_activity");
+    const bool runtimeOnly =
+        (association.source.rfind("mcpti_", 0) == 0 &&
+         association.source != "mcpti_activity") ||
+        (association.source.rfind("hcu_", 0) == 0 &&
+         association.source != "hcu_activity") ||
+        (topspti && association.source != "topspti_activity");
     // FlagPrism end
     bool syntheticTimelineEvent = false;
 
@@ -548,9 +561,12 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
       }
     }
 
-    auto metric = std::make_shared<KernelMetric>(
-        event.startTimeNs, event.endTimeNs, 1, event.deviceId,
-        static_cast<uint64_t>(deviceType), event.streamId);
+    auto makeMetric = [&] {
+      // Tree and trace data aggregate metrics in place.
+      return std::make_shared<KernelMetric>(
+          event.startTimeNs, event.endTimeNs, 1, event.deviceId,
+          static_cast<uint64_t>(deviceType), event.streamId);
+    };
     auto vendorMetrics =
         makeVendorMetrics(association, event, syntheticTimelineEvent);
     auto mergeOpSummaryIntoExistingScope =
@@ -572,17 +588,22 @@ size_t overlayVendorRuntimeMetrics(Data *treeData, Data *timelineData,
     if (!syntheticTimelineEvent && !runtimeOnly) {
       if (!mergeOpSummaryIntoExistingScope &&
           !mergeNvidiaActivityIntoExistingScope) {
-        treeData->addMetric(scopeId, metric);
+        treeData->addMetric(scopeId, makeMetric());
       }
       treeData->addMetrics(scopeId, vendorMetrics);
     }
     // FlagPrism end
     if (timelineData) {
+      auto timelineScopeId = scopeId;
+      if (topspti && runtimeOnly && association.runtimeEvent.scopeId != 0) {
+        timelineScopeId = Scope::getNewScopeId();
+        timelineData->addOp(timelineScopeId, makeUniqueRuntimeOpName(event));
+      }
       if (!mergeOpSummaryIntoExistingScope &&
           !mergeNvidiaActivityIntoExistingScope) {
-        timelineData->addMetric(scopeId, metric);
+        timelineData->addMetric(timelineScopeId, makeMetric());
       }
-      timelineData->addMetrics(scopeId, vendorMetrics);
+      timelineData->addMetrics(timelineScopeId, vendorMetrics);
     }
     overlayCount++;
   }
@@ -755,8 +776,18 @@ void Session::finalize(const std::string &outputFormat) {
     metadata.config["runtime_base_host_fallback_associations"] =
         std::to_string(hostFallbackCount);
 
-    cleanupTemporaryCannOutput(vendorPlan, metadata.config,
-                               metadata.degradeReasons);
+    if (hookName == "instrumentation" &&
+        adapterOptionEnabled(vendorPlan.requested.adapterOptions,
+                             {"aclprof_output_private_root"}, false)) {
+      // The bundle collector copies and validates the SDK databases before
+      // deleting the temporary directory.
+      metadata.config["aclprof_output_cleanup"] =
+          "deferred_to_python_bundle_export";
+      metadata.config["aclprof_output_retained"] = "true";
+    } else {
+      cleanupTemporaryCannOutput(vendorPlan, metadata.config,
+                                 metadata.degradeReasons);
+    }
 
     data->dumpToPath(makeArtifactPath(path, ".hatchet"), "hatchet");
     if (timelineData) {
@@ -988,6 +1019,16 @@ size_t SessionManager::addSession(const std::string &path,
   sessionPaths[path] = sessionId;
   sessions[sessionId] = std::move(session);
   return sessionId;
+}
+
+bool SessionManager::isActiveSessionForProfiler(
+    size_t sessionId, const std::string &profilerName) const {
+  std::shared_lock<std::shared_mutex> lock(mutex);
+  auto session = sessions.find(sessionId);
+  auto active = activeSessions.find(sessionId);
+  return session != sessions.end() && active != activeSessions.end() &&
+         active->second &&
+         toLower(session->second->profilerName) == toLower(profilerName);
 }
 
 void SessionManager::finalizeSession(size_t sessionId,

@@ -31,8 +31,8 @@ struct AllocateProtonSharedMemoryPass
       // We ignore the shared memory allocations that have been allocated by the
       // triton conversion pass.
       if (!alloc->hasAttr("allocation.offset")) {
-        int offset =
-            llvm::alignTo(sharedMemUsed, proton::gpu::getBytesPerClockEntry());
+        int offset = llvm::alignTo(sharedMemUsed,
+                                   proton::gpu::getBytesPerClockEntry(mod));
         alloc->setAttr("allocation.offset",
                        IntegerAttr::get(IntegerType::get(ctx, 32), offset));
         // Compute the proton buffer size in bytes.

@@ -66,7 +66,7 @@ endif()
 set(FLAGTREE_PROFILER_CUDA_RUNTIME OFF)
 set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME OFF)
 if(FLAGTREE_PROFILER_GPU_RUNTIME)
-  if(FLAGPRISM_BACKEND STREQUAL "hcu")
+  if(FLAGPRISM_BACKEND MATCHES "^(amd|hcu)$")
     set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME ON)
   elseif(FLAGPRISM_BACKEND STREQUAL "nvidia")
     set(FLAGTREE_PROFILER_CUDA_RUNTIME ON)
@@ -74,6 +74,16 @@ if(FLAGTREE_PROFILER_GPU_RUNTIME)
     set(FLAGTREE_PROFILER_CUDA_RUNTIME ON)
     set(FLAGTREE_PROFILER_ROCTRACER_RUNTIME ON)
   endif()
+endif()
+
+if(FLAGPRISM_BACKEND STREQUAL "amd" AND FLAGTREE_PROFILER_ROCTRACER_RUNTIME)
+  find_path(ROCTRACER_INCLUDE_DIR roctracer/roctracer.h
+    HINTS "$ENV{ROCM_PATH}/include" /opt/rocm/include
+          "${FLAGTREE_SOURCE_DIR}/third_party/amd/backend/include" REQUIRED)
+  find_path(FLAGPRISM_ROCM_INCLUDE_DIR hip/hip_runtime_api.h
+    HINTS "$ENV{HIP_PATH}/include" "$ENV{ROCM_PATH}/include" /opt/rocm/include
+          "${FLAGTREE_SOURCE_DIR}/third_party/amd/backend/include" REQUIRED)
+  include_directories(SYSTEM "${FLAGPRISM_ROCM_INCLUDE_DIR}")
 endif()
 
 if(FLAGPRISM_BACKEND STREQUAL "hcu")
@@ -170,6 +180,12 @@ function(add_profiler_library name)
     FLAGTREE_PROFILER_CUDA_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_CUDA_RUNTIME}>
     FLAGTREE_PROFILER_ROCTRACER_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_ROCTRACER_RUNTIME}>)
   flagprism_apply_backend_compile_definitions(${name})
+  foreach(vendor IN ITEMS ascend tianshu mthreads nvidia)
+    if(FLAGPRISM_BACKEND MATCHES "^(all|${vendor})$")
+      string(TOUPPER "${vendor}" vendor_define)
+      target_compile_definitions(${name} PRIVATE FLAGPRISM_PROFILER_${vendor_define})
+    endif()
+  endforeach()
   if(FLAGTREE_MTHREADS_MUPTI_INCLUDE_DIR AND
      (FLAGPRISM_BACKEND STREQUAL "mthreads" OR
       FLAGPRISM_BACKEND STREQUAL "all"))
@@ -218,6 +234,9 @@ endif()
 # FlagPrism end
 add_subdirectory("${PROFILER_COMMON_DIR}")
 add_subdirectory("${PROFILER_SRC_DIR}")
+if(LLVM_PACKAGE_VERSION AND NOT FLAGPRISM_BACKEND MATCHES "^(ascend|enflame)$")
+  add_subdirectory(Dialect/tools)
+endif()
 if(FLAGTREE_PROFILER_STANDALONE)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/Dialect"
                    "${CMAKE_CURRENT_BINARY_DIR}/Profiler/Dialect")
@@ -303,4 +322,26 @@ if(FLAGTREE_PROFILER_STANDALONE)
     BUILD_RPATH "$ORIGIN/../../triton/_C"
     INSTALL_RPATH "$ORIGIN/../../triton/_C"
   )
+endif()
+
+# Older CUPTI installations still build the normal NVIDIA profiler.
+if(FLAGTREE_PROFILER_CUDA_RUNTIME)
+  find_path(FLAGPRISM_SASS_INCLUDE cupti_sass_metrics.h HINTS
+    "$ENV{CUPTI_ROOT}/include" "${CUPTI_INCLUDE_DIR}" "$ENV{CUDA_HOME}/extras/CUPTI/include")
+  find_library(FLAGPRISM_SASS_CUPTI cupti HINTS
+    "${FLAGPRISM_SASS_INCLUDE}/../lib" "${FLAGPRISM_SASS_INCLUDE}/../lib64")
+  if(FLAGPRISM_SASS_INCLUDE AND FLAGPRISM_SASS_CUPTI)
+    add_library(flagprism_sass MODULE csrc/lib/Profiler/Cupti/SassReplay.cpp)
+    if(EXISTS "${FLAGPRISM_SASS_INCLUDE}/cupti_range_profiler.h")
+      target_sources(flagprism_sass PRIVATE csrc/lib/Profiler/Cupti/RangeReplay.cpp)
+      target_compile_definitions(flagprism_sass PRIVATE FLAGPRISM_CUPTI_RANGE_REPLAY)
+    endif()
+    target_include_directories(flagprism_sass PRIVATE "${FLAGPRISM_SASS_INCLUDE}" "${CUPTI_INCLUDE_DIR}" "${CUDA_INCLUDE_DIR}")
+    target_link_libraries(flagprism_sass PRIVATE Python3::Module pybind11::headers "${FLAGPRISM_SASS_CUPTI}")
+    set_target_properties(flagprism_sass PROPERTIES PREFIX "" OUTPUT_NAME "_sass")
+    if(FLAGPRISM_PYTHON_DIR)
+      set_target_properties(flagprism_sass PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_profiler_output_dir}")
+    endif()
+    add_dependencies(flagtree_profiler_native flagprism_sass)
+  endif()
 endif()

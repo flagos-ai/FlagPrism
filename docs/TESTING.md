@@ -60,6 +60,7 @@ L2 的全面内容精度、地址语义、协议 ABI 等边界另有专项回归
 python3 test.py --stages debugger             # L1 和 L2
 python3 test.py --stages debugger --level 2   # 仅 L2
 python3 test.py --stages profiler
+python3 test.py --stages detail --ops sum,softmax,addmm --min-ops 3
 python3 test.py --stages execute
 python3 test.py --devices 0,1,2,3 --jobs 4
 python3 test.py --torch-extension torch_gcu --profiler-backend enflame
@@ -86,7 +87,26 @@ L2 默认超时 600 秒，其余阶段及普通执行补跑为 180 秒；`--time
 
 `passed_api_ids` / `passed_operator_families` 包含按政策放行的 WARNING；实际采集成功请查看 PASS 数量。
 
+昇腾的默认 Triton hook 采集 IR。要验证设备侧 kernel 耗时，在安装 CANN 的 Python 环境中启用活动采集（示例使用设备 0）：
+
+```bash
+FLAGTREE_PROFILER_CANN_TRITON_HOOK_LEGACY=1 \
+  python3 test.py --stages profiler --devices 0 \
+  --torch-extension torch_npu --profiler-backend cann \
+  --ops add,addmm,sum,softmax --min-ops 4
+```
+
 ## 专项回归
+
+新设备先运行 `--stages detail`。它在同一进程中按 1→2→1 切换，检查每次的编译等级、事件读回、算子输出与 CPU 参考的一致性，并验证结束会话后仍能普通执行。
+
+已有捕获可单独验证导出，将 `BUNDLE` 换为捕获目录：
+
+```bash
+python3 test.py --timeline-bundle BUNDLE --out test-results/timeline
+```
+
+测试生成 HTML 和两份 Perfetto 时间线，核对文件哈希、事件 ID、时间边界和源码位置。用 Perfetto UI 或 Trace Processor 可进一步检查导出文件。
 
 `Debugger/test/` 和 `Profiler/test/` 保留编译器、协议与厂商边界测试，包括混合宽度 payload、
 L1/L2 混合级别和 TOPSPTI 暂停/恢复及会话拒绝后的重试。这些测试不依赖 FlagGems。

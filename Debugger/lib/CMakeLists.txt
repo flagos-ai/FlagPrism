@@ -12,6 +12,13 @@ add_triton_library(FlagTreeDebuggerRuntime
 )
 flagprism_enable_debugger_runtime(FlagTreeDebuggerRuntime)
 flagprism_apply_backend_compile_definitions(FlagTreeDebuggerRuntime)
+# Native runtime validation reports invalid buffer/launch contracts by
+# exception. LLVM's default -fno-exceptions policy is suitable for compiler
+# passes, but not this runtime target (also built by the full core graph).
+target_compile_options(FlagTreeDebuggerRuntime PRIVATE
+  $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fexceptions>
+  $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/EHsc>
+)
 
 add_triton_library(FlagTreeDebuggerFrontend
   Frontend/Bridge.cpp
@@ -23,6 +30,12 @@ add_triton_library(FlagTreeDebuggerFrontend
 )
 flagprism_enable_debugger_runtime(FlagTreeDebuggerFrontend)
 flagprism_apply_backend_compile_definitions(FlagTreeDebuggerFrontend)
+# Bridge owns prepare rollback and preserves SDK exceptions across cleanup.
+# Its LLVM add_triton_library target also inherits -fno-exceptions.
+target_compile_options(FlagTreeDebuggerFrontend PRIVATE
+  $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fexceptions>
+  $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/EHsc>
+)
 
 add_library(FlagTreeDebuggerDecode STATIC
   Metadata/TrackedOpTable.cpp
@@ -39,6 +52,7 @@ add_triton_library(FlagTreeDebugger
   Metadata/Passes.cpp
   Instrumentation/Collectors.cpp
   Instrumentation/Passes.cpp
+  Instrumentation/AscendProgramAnchor.cpp
   Instrumentation/RecordBuilder.cpp
   Instrumentation/Writer.cpp
   Decode/Decoder.cpp
@@ -52,6 +66,7 @@ add_triton_library(FlagTreeDebugger
   FlagTreeDebuggerRuntime
   MLIRArithDialect
   MLIRIR
+  MLIRLLVMDialect
   MLIRMathDialect
   MLIRPass
   MLIRPtrDialect

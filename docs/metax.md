@@ -19,15 +19,15 @@ artifact and are overlaid into Hatchet and timeline reports. The collector is
 compiled against the installed MACA SDK headers. Zero/invalid intervals and
 lost activity records are errors; host API duration is not substituted for
 device duration. Unsupported counter requests are reported in `degrade_reasons`.
-Instruction-level device timing and validated achieved occupancy are still unavailable;
-theoretical resource occupancy is available explicitly.
+The activity collector reports kernel intervals and can provide theoretical
+resource occupancy. For source-linked observations within a kernel, use Detail
+with the compatible MACA LLVM recorder.
 
 <!-- FlagPrism：shared IR route and activity-backed metric capabilities. -->
 Both `hook="triton"` and `hook="instrumentation"` also use the shared Debugger
 IR collector. Their reports include operation counts and read/write byte counts;
 MCPTI remains the source of device kernel durations. IR collection adds overhead
-to the measured kernel. Use `hook=None` for activity-only timing. Instruction
-cycle timelines are unavailable on MetaX.
+to the measured kernel. Use `hook=None` for activity-only timing.
 
 Request `vendor_metrics=launch_stats,resource_usage,kernel_duration` in the mode
 string for MCPTI grid/block dimensions, registers per thread, shared/local memory
@@ -95,8 +95,14 @@ python -m pytest -q Debugger/test/python/runtime/test_metax_clock_probe.py
 These are local counter ticks. A stable tick-to-nanosecond conversion and
 cross-SM clock alignment have not been established. The SDK device clock property
 is a reported clock limit, not a sufficient calibration for every execution.
-The production internal timeline remains disabled on MetaX. The probe does not
-claim cycle-accurate latency for arbitrary individual IR operations.
+Detail uses local device-counter intervals and identifies their clock domain in
+the export. Open the HTML or Perfetto views described in the
+[Profiler guide](../Profiler/README.md). Level 1 shows source-linked phases.
+Level 2 shows the selected native observation sites. To link phases and sites
+from separately captured plans, use
+`flagtree.profiler.timeline_metax_phases.link_detail_level_plans()`, which
+checks their compilation identity before linking. Each capture retains its own
+clock and event data.
 
 ## Runtime activity and hardware counters
 
@@ -156,14 +162,14 @@ before starting collection.
 `achieved_occupancy` is deliberately excluded: the installed SDK enumerates it,
 but its evaluated result failed the expected ratio bounds in hardware tests.
 Enumeration or successful group enable alone is not treated as metric support.
-Overlapping MetaX sessions and instruction-level cycle timelines remain
+Overlapping MetaX activity-collection sessions remain
 unsupported.
 <!-- FlagPrism end -->
 
 ## Joint source build
 
-Use the two repositories on `metax-202610-dev`. Keep the FlagPrism checkout
-separate and use the source override supported by FlagTree:
+Use a FlagTree checkout with the MACA backend. Point the build at your
+FlagPrism checkout:
 
 ```bash
 cd FlagTree
@@ -181,10 +187,9 @@ and `lib/libmcpti.so` are required. Use the MetaX LLVM and backend plugin
 versions selected in FlagTree's `python/setup_tools/utils/metax.py`.
 A generic upstream LLVM package is not a replacement for the vendor toolchain.
 
-The only FlagTree source changes are the Python/CMake component allowlists and
-the MetaX launcher wrapper. Original replaced statements remain commented;
-new blocks use `FlagPrism：` and `FlagPrism end` markers. Triton compiler passes
-and the MetaX code generation pipeline are unchanged.
+Detail requires the MACA compiler to pass optimized LLVM with source
+locations to the recorder, and the launcher to validate the profiling buffer
+before allocation.
 
 The current upstream MetaX graph can schedule MCTLE header consumers too early
 on a first build. Generate its headers before compiling the full graph. For a

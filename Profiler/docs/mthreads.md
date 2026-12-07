@@ -2,8 +2,7 @@
 
 ## Capability contract
 
-The mthreads adapter has two collection paths. They intentionally share one
-FlagPrism artifact schema but do not pretend to provide the same measurements.
+The table describes MUPTI activity and vendor counters. Use Detail for timing inside a Triton kernel.
 
 | Capability | Collector | Status |
 | --- | --- | --- |
@@ -26,14 +25,25 @@ If an older runtime returns zero timestamps after an MT-Perf connection
 failure, FlagPrism discards that record, retains the matching callback launch
 data, and reports the number of invalid activity records as a degradation.
 
+## Source-linked Detail
+
+```bash
+flagtree-profiler -b mthreads -n musa-detail --mode detail:level=1 workload.py
+```
+
+Detail uses an LLVM recorder and a per-launch buffer on the MUSA launch
+stream. Run in eager mode. Level 1 shows phases and level 2 shows individual
+observation sites. Inspect intervals within their recorded clock domain. See
+the [timeline guide](../README.md#capture-and-read-a-kernel-timeline) to open the capture.
+
 ## Native validation
 
 Build FlagTree with `FLAGTREE_BACKEND=mthreads`, `FLAGPRISM_BACKEND=mthreads`,
-and `TRITON_BUILD_FLAGPRISM=ON`, then run:
+and `TRITON_BUILD_FLAGPRISM=ON`, then run from the FlagPrism checkout:
 
 ```bash
 FLAGTREE_RUN_MTHREADS_HARDWARE_TESTS=1 \
-python -m pytest -q third_party/FlagPrism/Profiler/test/test_mthreads.py -s
+python -m pytest -q Profiler/test/test_mthreads.py -s
 ```
 
 The hardware test verifies the vector-add result and requires exactly one

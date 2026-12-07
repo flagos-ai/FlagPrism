@@ -2,6 +2,7 @@ from triton.compiler import LazyDict
 from abc import abstractmethod
 from typing import Dict, Any, Optional
 from collections import defaultdict
+import sys
 import triton.knobs as knobs
 
 
@@ -21,6 +22,10 @@ class Hook:
     @abstractmethod
     def exit(self, metadata: LazyDict) -> None:
         raise NotImplementedError
+
+    def abort_enter(self, metadata: LazyDict, error: BaseException) -> None:
+        """Release a successful enter when a later hook rejects the launch."""
+        self.exit(metadata)
 
     @abstractmethod
     def activate(self) -> None:
@@ -47,8 +52,25 @@ class HookManager:
 
     @staticmethod
     def enter(metadata: LazyDict) -> None:
-        for hook in HookManager.active_hooks:
-            hook.enter(metadata)
+        entered = []
+        try:
+            for hook in tuple(HookManager.active_hooks):
+                hook.enter(metadata)
+                entered.append(hook)
+        except BaseException as error:
+            for hook in reversed(entered):
+                try:
+                    hook.abort_enter(metadata, error)
+                except BaseException as cleanup_error:
+                    if hasattr(error, "add_note"):
+                        error.add_note(
+                            f"{type(hook).__name__} rollback failed: {cleanup_error}"
+                        )
+                    else:
+                        print(
+                            f"{type(hook).__name__} rollback failed: {cleanup_error}",
+                            file=sys.stderr)
+            raise
 
     @staticmethod
     def exit(metadata: LazyDict) -> None:
@@ -64,7 +86,7 @@ class HookManager:
             sessions = [session]
 
         for session in sessions:
-            for hook in HookManager.session_hooks[session]:
+            for hook in HookManager.session_hooks.get(session, {}):
                 if hook not in HookManager.active_hooks:
                     hook.activate()
                     HookManager.active_hooks.append(hook)
@@ -81,7 +103,7 @@ class HookManager:
 
         deactivated_hooks = set()
         for session in sessions:
-            for hook in HookManager.session_hooks[session]:
+            for hook in HookManager.session_hooks.get(session, {}):
                 if hook in HookManager.active_hooks:
                     deactivated_hooks.add(hook)
                 HookManager.session_hooks[session][hook] = False
@@ -89,7 +111,7 @@ class HookManager:
         # Check if any other sessions rely on this hook
         for hook in deactivated_hooks:
             if not any(
-                    session_hooks[hook]
+                    session_hooks.get(hook, False)
                     for session_hooks in HookManager.session_hooks.values()):
                 hook.deactivate()
                 HookManager.active_hooks.remove(hook)
@@ -112,24 +134,37 @@ class HookManager:
     def unregister(session: Optional[int] = None) -> None:
         if session is not None and session not in HookManager.session_hooks:
             return
-
         if session is None:
-            for hook in HookManager.active_hooks:
-                hook.deactivate()
-            HookManager.active_hooks.clear()
+            removed = list(HookManager.active_hooks)
             HookManager.session_hooks.clear()
         else:
-            popped_hooks = HookManager.session_hooks.pop(session)
-            # Deactivate hooks that are not used by any other session
-            for hook, active in popped_hooks.items():
-                if not active:
-                    continue
-                if not any(session_hooks[hook] for session_hooks in
-                           HookManager.session_hooks.values()):
-                    hook.deactivate()
+            popped = HookManager.session_hooks.pop(session)
+            removed = [
+                hook for hook, active in popped.items() if active and not any(
+                    hooks.get(hook, False)
+                    for hooks in HookManager.session_hooks.values())
+            ]
+        errors = []
+        for hook in removed:
+            try:
+                hook.deactivate()
+            except Exception as error:
+                errors.append(error)
+            finally:
+                if hook in HookManager.active_hooks:
                     HookManager.active_hooks.remove(hook)
-        # Unregister the heads
         if not HookManager.active_hooks:
-            knobs.runtime.kernel_load_end_hook.remove(HookManager.init_handle)
-            knobs.runtime.launch_enter_hook.remove(HookManager.enter)
-            knobs.runtime.launch_exit_hook.remove(HookManager.exit)
+            for dispatcher, callback in ((knobs.runtime.kernel_load_end_hook,
+                                          HookManager.init_handle),
+                                         (knobs.runtime.launch_enter_hook,
+                                          HookManager.enter),
+                                         (knobs.runtime.launch_exit_hook,
+                                          HookManager.exit)):
+                try:
+                    dispatcher.remove(callback)
+                except Exception as error:
+                    errors.append(error)
+        if errors:
+            raise RuntimeError("Hook cleanup failed: " +
+                               "; ".join(str(error)
+                                         for error in errors)) from errors[0]

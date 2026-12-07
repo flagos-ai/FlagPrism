@@ -7,36 +7,21 @@
 #include <mcr/mc_runtime_api.h>
 #endif
 // FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_ASCEND
 #include "Driver/Ascend/AscendApi.h"
 #endif
-// FlagPrism end
 #if FLAGTREE_PROFILER_CUDA_RUNTIME
 #include "Driver/GPU/CudaApi.h"
 #endif
 #if FLAGTREE_PROFILER_ROCTRACER_RUNTIME
 #include "Driver/GPU/HipApi.h"
 #endif
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_TIANSHU
 #include "Driver/Tianshu/TianshuApi.h"
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_MTHREADS
 #include "Driver/Mthreads/MthreadsApi.h"
 #endif
-// FlagPrism end
 
 #include "Utility/Errors.h"
 
@@ -69,36 +54,21 @@ Device getDevice(DeviceType type, uint64_t index) {
     return hip::getDevice(index);
   }
 #endif
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) &&                                     \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_ASCEND
   if (type == DeviceType::ASCEND) {
     return ascend::getDevice(index);
   }
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_MTHREADS) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_TIANSHU
   if (type == DeviceType::TIANSHU) {
     return tianshu::getDevice(index);
   }
 #endif
-// FlagPrism end
-// FlagPrism：exclude unrelated SDKs in MetaX builds.
-#if !defined(FLAGPRISM_BACKEND_HCU) && !defined(FLAGPRISM_BACKEND_METAX) &&    \
-    !defined(FLAGPRISM_BACKEND_ENFLAME) &&                                     \
-    !defined(FLAGPRISM_BACKEND_ASCEND) &&                                      \
-    !defined(FLAGPRISM_BACKEND_TIANSHU) && !defined(FLAGPRISM_BACKEND_NVIDIA)
+#ifdef FLAGPRISM_PROFILER_MTHREADS
   if (type == DeviceType::MTHREADS) {
     return mthreads::getDevice(index);
   }
 #endif
-  // FlagPrism end
   throw std::runtime_error("DeviceType not supported");
 }
 

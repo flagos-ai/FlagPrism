@@ -13,6 +13,7 @@ namespace debugger {
 class RuntimeBackendAdapter {
 public:
   virtual ~RuntimeBackendAdapter() = default;
+  virtual void requireEager(uint64_t) const {}
 
   virtual TransferDriverKind driverKind() const = 0;
   virtual const char *name() const = 0;

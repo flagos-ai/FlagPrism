@@ -89,8 +89,10 @@ def test_ir_record_buffer_capacity(monkeypatch):
 
 
 def test_ir_record_capacity_is_part_of_cache_mode(monkeypatch):
+    from flagtree.debugger import api as debugger_api
     from flagtree.debugger.compiler import apply_compile_options, get_instrumentation_mode
 
+    monkeypatch.setattr(debugger_api, "is_available", lambda: True)
     monkeypatch.setenv("FLAGTREE_PROFILER_IR_RECORD_BUFFER_MB", "32")
     profiler_profile._activate_instrumentation()
     try:
@@ -127,7 +129,8 @@ def test_native_instrumentation_preserves_mode_and_default_hook(monkeypatch):
     monkeypatch.setattr(
         profiler_profile,
         "InstrumentationHook",
-        lambda selected_mode: ("instrumentation", selected_mode),
+        lambda selected_mode, *, observation_plan:
+        ("instrumentation", selected_mode, observation_plan),
     )
     monkeypatch.setattr(
         profiler_profile.HookManager,
@@ -144,12 +147,13 @@ def test_native_instrumentation_preserves_mode_and_default_hook(monkeypatch):
         )
         assert session == 71
         assert calls["start"][4] == f"cuda:{mode}"
-        assert calls["hook"] == (("instrumentation", mode), 71)
+        assert calls["hook"] == (("instrumentation", mode, None), 71)
     finally:
         profiler_profile._active_sessions.clear()
 
 
-def test_finalize_preserves_data_specific_default_format(monkeypatch):
+def test_finalize_preserves_data_specific_default_format(
+        tmp_path, monkeypatch):
     calls = {}
     runtime = SimpleNamespace(finalize=lambda session, output_format: calls.
                               setdefault("finalize", (session, output_format)),
@@ -163,7 +167,10 @@ def test_finalize_preserves_data_specific_default_format(monkeypatch):
         staticmethod(lambda session=None: None),
     )
     profiler_profile._active_sessions.clear()
-    profiler_profile._active_sessions[72] = {"name": "trace"}
+    profiler_profile._active_sessions[72] = {
+        "session": 72,
+        "name": str(tmp_path / "trace"),
+    }
     profiler_profile.finalize(72)
     assert calls["finalize"] == (72, "")
 
@@ -394,6 +401,41 @@ def test_cann_defaults_host_timing_fallback_and_temporary_output(
     assert config["aclprof_output_path_temporary"] == "true"
 
 
+def test_cann_temporary_session_preserves_configured_parent(tmp_path):
+    from flagtree.profiler.cann_artifacts import retain_native_capture
+
+    output = tmp_path / "sdk-output"
+    output.mkdir()
+    sibling = output / "flagtree_profiler_session_0"
+    sibling.mkdir()
+    prior_capture = sibling / "previous.txt"
+    prior_capture.write_text("previous capture")
+    base = tmp_path / "profile"
+    session = profiler.start(
+        name=str(base),
+        backend="cann",
+        mode=(
+            "runtime_base:aclprof_runtime_enabled=true:"
+            f"aclprof_output_path={output}:aclprof_output_path_temporary=true:"
+            "aclprof_auto_export=false:mstx_enabled=false:"
+            "aclprof_msproftx_enabled=false"),
+    )
+    profiler.finalize(session)
+
+    assert list(output.iterdir()) == [sibling]
+    assert prior_capture.read_text() == "previous capture"
+    assert retain_native_capture(base, tmp_path / "bundle") is None
+
+
+def test_ir_export_preserves_corrupt_metadata(tmp_path):
+    meta = tmp_path / "profile.meta.json"
+    original = '{"backend":"cann"}\ntruncated record'
+    meta.write_text(original)
+    with pytest.raises(ValueError, match="profile.meta.json"):
+        profiler_profile._augment_ir_meta(meta, [], False)
+    assert meta.read_text() == original
+
+
 def test_cann_import_path_does_not_scan_session_parent(tmp_path, monkeypatch):
     import_dir = tmp_path / "import_only"
     import_dir.mkdir()
@@ -563,7 +605,13 @@ def test_triton_hook_chains_and_restores_existing_hooks_after_failed_start(
     assert calls[1][0] == "exit"
 
 
-def test_cann_correlates_op_summary_by_correlation_id(tmp_path, monkeypatch):
+def _assert_unassociated_native_summary(association):
+    assert association["state"] == "collected"
+    assert association["runtime_event"]["scope_id"] == 0
+    assert association["metrics"]["activity.association"] == "unassociated"
+
+
+def test_cann_keeps_op_summary_without_source_scope(tmp_path, monkeypatch):
     csv_dir = tmp_path / "summary"
     csv_dir.mkdir(parents=True, exist_ok=True)
     (csv_dir / "op_summary_0.csv").write_text("\n".join([
@@ -580,8 +628,7 @@ def test_cann_correlates_op_summary_by_correlation_id(tmp_path, monkeypatch):
     associations = _op_summary_associations(vendor_json)
     assert len(associations) == 1
     assoc = associations[0]
-    assert assoc["state"] == "collected"
-    assert "correlation_id" in assoc["note"]
+    _assert_unassociated_native_summary(assoc)
     assert assoc["metrics"]["aicore_time_ms"] == 0.2
     assert assoc["metrics"]["totalcycle"] == 12345
 
@@ -682,7 +729,8 @@ def test_cann_imports_hbm_read_write_bandwidth_csv(tmp_path, monkeypatch):
         "bandwidth_source"] == "direct_csv_column:memory_read_write_bandwidth"
 
 
-def test_cann_correlates_op_summary_by_task_id(tmp_path, monkeypatch):
+def test_cann_does_not_associate_summary_by_task_id_alone(
+        tmp_path, monkeypatch):
     csv_dir = tmp_path / "summary"
     csv_dir.mkdir(parents=True, exist_ok=True)
     (csv_dir / "op_summary_0.csv").write_text("\n".join([
@@ -698,11 +746,10 @@ def test_cann_correlates_op_summary_by_task_id(tmp_path, monkeypatch):
                                         monkeypatch)
     associations = _op_summary_associations(vendor_json)
     assert len(associations) == 1
-    assert associations[0]["state"] == "collected"
-    assert "task_id" in associations[0]["note"]
+    _assert_unassociated_native_summary(associations[0])
 
 
-def test_cann_correlates_op_summary_by_strict_runtime_key(
+def test_cann_does_not_associate_summary_by_name_and_timestamp(
         tmp_path, monkeypatch):
     csv_dir = tmp_path / "summary"
     csv_dir.mkdir(parents=True, exist_ok=True)
@@ -719,11 +766,10 @@ def test_cann_correlates_op_summary_by_strict_runtime_key(
                                         csv_dir, monkeypatch)
     associations = _op_summary_associations(vendor_json)
     assert len(associations) == 1
-    assert associations[0]["state"] == "collected"
-    assert "device_id/stream_id/op_name" in associations[0]["note"]
+    _assert_unassociated_native_summary(associations[0])
 
 
-def test_cann_fuzzy_match_requires_timestamp_window(tmp_path, monkeypatch):
+def test_cann_keeps_summary_without_runtime_match(tmp_path, monkeypatch):
     csv_dir = tmp_path / "summary"
     csv_dir.mkdir(parents=True, exist_ok=True)
     (csv_dir / "op_summary_0.csv").write_text("\n".join([
@@ -739,8 +785,7 @@ def test_cann_fuzzy_match_requires_timestamp_window(tmp_path, monkeypatch):
                                         csv_dir, monkeypatch)
     associations = _op_summary_associations(vendor_json)
     assert len(associations) == 1
-    assert associations[0]["state"] == "unmatched"
-    assert "No runtime event matched" in associations[0]["note"]
+    _assert_unassociated_native_summary(associations[0])
 
 
 def test_cann_real_direct_exports_bandwidth(real_cann_direct_run):

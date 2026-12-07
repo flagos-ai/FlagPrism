@@ -396,7 +396,23 @@ public:
 
 已有的 FlagTree 编译回调和 launch 接口应优先复用；新后端尚未接入时，在 FlagTree 侧补齐相应的编译和启动接入，采集和解析逻辑放在 FlagPrism。
 
-## 6. 验证
+## 6. Detail 时间线
+
+先在 [DetailBackend](../Profiler/python/flagtree_profiler/timeline_backends.py) 注册后端名称、采集器和缓冲容量。AMD 和海光共用 `hip` 目标名，需通过 driver 区分。兼容芯片可复用已有采集器。
+
+| 接入步骤 | 要提供什么 |
+| --- | --- |
+| 选择观测点 | 从编译产物中识别操作，保留观测点与源码位置的对应关系。 |
+| 插桩 | 按计划写入记录。编译产物和解码器须使用同一套记录格式。 |
+| 回读与解码 | 为每条事件标明观测点、执行单元、时钟域和记录是否完整。等待区间须有起止两条记录。 |
+
+以[海光采集器](../Profiler/python/flagtree_profiler/hooks/timeline_hcu.py)为例，它复用 LLVM 插桩和解码流程，通过 HIP 分配和读回缓冲。
+添加原生指令规则见 [native_ops.h](../Profiler/Dialect/tools/llvm-timeline/native_ops.h)，执行坐标和时钟见 [target.h](../Profiler/Dialect/tools/llvm-timeline/target.h)，厂商 LLVM 文本兼容处理见 [ir_compat.h](../Profiler/Dialect/tools/llvm-timeline/ir_compat.h)。
+使用 Debugger 隐藏指针传递缓冲时，在注册项指定 `DebuggerLaunch`；燧原是现有示例。
+
+## 7. 验证
+
+通过[统一测试入口](TESTING.md#专项回归)验证 Detail 切换、事件读回、源码定位和会话结束后的普通运行。
 
 适配后，在目标芯片上进入 FlagPrism 仓库根目录，运行统一算子验收：
 

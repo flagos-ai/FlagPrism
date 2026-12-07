@@ -18,9 +18,10 @@ export LLVM_SYSPATH="$KURAMA_LLVM_DIR"
 MAX_JOBS=24 python3 -m pip install -e . --no-build-isolation --no-deps
 ```
 
-构建从 `/opt/tops/include`、`/opt/tops/lib` 和
-`/opt/tops/extras/TOPSPTI/{include,lib64}` 查找依赖。TOPSPTI 的公开 API
-链接 `libtopspti.so`，由 SDK 转发到运行时；不是直接链接内部的 `libtopspti_rt.so`。
+普通 Profiler 从 TOPS Runtime 和 TOPSPTI 的公开库加载设备活动接口。
+运行时先按动态链接器的搜索路径查找 `libtopsrt.so.1`、`libtopspti.so`，
+并支持 TOPS SDK 的标准安装布局。联合构建将 GCU recorder 安装到 Debugger
+包内，供 Detail 采集调用。
 
 FlagTree 一侧也需要配套的构建注册、GCU launcher 和编译器改动；仅更新 FlagPrism 不足以完成联合集成。
 SDK 二进制是外部构建依赖，不属于 FlagPrism 源码补丁。
@@ -96,11 +97,22 @@ TOPSPTI runtime/driver callbacks 建立 correlation ID 与 Triton scope 的映�
 kernel activities 提供设备 start/end（ns）、device ID、stream ID 和 kernel 名称。
 活动按 API 启动时的会话归属过滤，暂停期间的 kernel 不计入报告。
 同一 vendor 暂不支持重叠会话；拒绝创建不会残留无效会话路径。
-flush 会同步当前 GCU 并检查 dropped records；无效时间戳或丢失记录报错。
+flush 会同步当前 GCU，丢失记录时报告错误。设备时间戳缺失或无效的活动
+保留在 `.vendor.json` 中，供检查发射几何和采集状态。
 
-输出使用公共 Hatchet、timeline、meta、vendor 格式。基础 kernel 时间来自设备，
-没有 host timing fallback。此实现没有声明支持硬件性能计数器：必需但未支持的
-指标报错，可选指标记录 unsupported 原因。
+Hatchet 报告只使用有效的设备时间戳。时间线另列主机 API 和拷贝活动。
+要通过 TCU 采集可用的硬件计数器，使用 [Profiler 指南](../Profiler/README.md#collect-hardware-counters)中的 CLI 命令，并指定 `-b enflame`。
+
+## Detail 时间线
+
+GCU300 的 Detail 需要带 FlagPrism 编译和启动回调的 FlagTree，以及可用的 GCU recorder。使用 eager 模式：
+
+```bash
+flagtree-profiler --backend enflame --name profile-run --mode detail:level=2 workload.py
+flagtree-profiler timeline-view profile-run --views both -o timeline-views
+```
+
+在 `timeline-views/index.html` 选择捕获并查看源码与设备事件。Detail 需要在 graph capture 之外启动。
 
 ## 验收
 

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -72,7 +73,8 @@ uint32_t getSequenceUInt32(py::handle value, size_t index, uint32_t fallback) {
   int64_t dim = py::cast<int64_t>(sequence[index]);
   if (dim <= 0 ||
       static_cast<uint64_t>(dim) > std::numeric_limits<uint32_t>::max()) {
-    throw std::out_of_range("launch grid dimension must fit uint32_t");
+    throw std::invalid_argument(
+        "launch grid dimension must be positive and fit uint32_t");
   }
   return static_cast<uint32_t>(dim);
 }
@@ -379,6 +381,8 @@ py::dict toPyRingBufferHeader(const RingBufferHeader &header) {
   dict["flags"] = header.flags;
   dict["record_size"] = header.recordSize;
   dict["payload_offset"] = header.payloadOffset;
+  dict["reserved0"] = header.reserved0;
+  dict["reserved1"] = header.reserved1;
   return dict;
 }
 
@@ -506,6 +510,21 @@ py::dict toPyDecodedRecord(const DecodedRecord &record) {
     dict["duration_cycle"] = raw.durationCycle;
     return dict;
   }
+  if (const auto *timeline =
+          std::get_if<DecodedDynamicTimelineRecord>(&record)) {
+    const auto &raw = timeline->raw;
+    dict["record_kind"] = "DYNAMIC_TIMELINE";
+    dict["op_id"] = raw.header.opId;
+    dict["logical_instance_id"] = raw.header.logicalInstanceId;
+    dict["start_cycle"] = raw.startCycle;
+    dict["end_cycle"] = raw.endCycle;
+    dict["duration_cycle"] = raw.durationCycle;
+    dict["actor_id"] = raw.actorId;
+    dict["sequence"] = raw.sequence;
+    dict["attempted_ordinal"] = raw.attemptedOrdinal;
+    dict["commit_tag"] = raw.commitTag;
+    return dict;
+  }
   const auto &raw = std::get<DecodedFullValueRefRecord>(record).raw;
   dict["record_kind"] = "FULL_VALUE";
   dict["op_id"] = raw.header.opId;
@@ -531,7 +550,8 @@ py::dict toPyDecodedRun(const DecodedDebugRun &run) {
 class PreparedLaunchHandle {
 public:
   PreparedLaunchHandle(const py::dict &metadata, uint64_t streamHandle,
-                       py::handle runtimeMetadataValue) {
+                       py::handle runtimeMetadataValue,
+                       bool initialize = true) {
     auto bridge = createFrontendBridge();
 
     DebugCompileRequest compileRequest;
@@ -559,12 +579,296 @@ public:
 
     DebugRuntimeMetadata runtimeMetadata =
         parseRuntimeMetadata(runtimeMetadataValue);
+    const auto compiledCensusLayout =
+        getStringOr(metadata, "debug_record_layout", "");
+    const auto isAscendCensus = [](const std::string &layout) {
+      return layout == "ascend_source_census_v1" ||
+             layout == "ascend_source_census_v2" ||
+             layout == "ascend_source_census_v3";
+    };
+    if (isAscendCensus(runtimeMetadata.recordLayout) ||
+        isAscendCensus(compiledCensusLayout)) {
+      const bool aligned = compiledCensusLayout == "ascend_source_census_v3";
+      const bool compact =
+          aligned || compiledCensusLayout == "ascend_source_census_v2";
+      const uint32_t version = aligned ? 3 : compact ? 2 : 1;
+      const uint32_t columns =
+          compact ? getUInt32Or(metadata, "debug_census_columns", 0) : 128;
+      if (!isAscendCensus(compiledCensusLayout) ||
+          runtimeMetadata.recordLayout != compiledCensusLayout || !columns ||
+          columns > 128 ||
+          getUInt32Or(metadata, "debug_census_version", 0) != version ||
+          getUInt32Or(metadata, "debug_record_size", 0) != 8 ||
+          getUInt32Or(metadata, "debug_records_per_instance", 0) !=
+              3 * columns ||
+          runtimeMetadata.recordsPerInstance != 3 * columns ||
+          !runtimeMetadata.hasLaunchGrid)
+        throw std::invalid_argument("Ascend census requires actual grid and "
+                                    "matching compiler physical layout");
+      if (compact) {
+        if (!metadata.contains("debug_census_columns") ||
+            !PyLong_CheckExact(metadata["debug_census_columns"].ptr()) ||
+            !metadata.contains("debug_ascend_census_sites") ||
+            !py::isinstance<py::list>(metadata["debug_ascend_census_sites"]) ||
+            py::len(metadata["debug_ascend_census_sites"]) != columns ||
+            !metadata.contains("debug_ascend_census_abi") ||
+            !py::isinstance<py::dict>(metadata["debug_ascend_census_abi"]))
+          throw std::invalid_argument(
+              "Ascend census v2 requires the actual frontend column inventory");
+        auto abi = metadata["debug_ascend_census_abi"].cast<py::dict>();
+        if (getUInt32Or(abi, "version", 0) != version ||
+            getUInt32Or(abi, "site_count", 0) != columns ||
+            getUInt32Or(abi, "record_size", 0) != 8 ||
+            getUInt32Or(abi, "records_per_instance", 0) != 3 * columns ||
+            getStringOr(abi, "record_layout", "") != compiledCensusLayout)
+          throw std::invalid_argument("Ascend census v2 native frontend ABI "
+                                      "conflicts with compiler metadata");
+      }
+      const uint64_t actorCells = aligned ? ((columns + 7) / 8) * 8 : columns;
+      uint64_t cells = checkedMulU64(launchGridProduct(runtimeMetadata),
+                                     3 * actorCells, "Ascend census cells");
+      // V3 cell budgets include the complete 64-byte header and all actor
+      // padding. The shared runtime allocator contributes its original 32-byte
+      // prefix, so reserve four fewer payload cells than the total cell budget.
+      if (aligned) {
+        if (cells > std::numeric_limits<uint64_t>::max() - 8)
+          throw std::invalid_argument("Ascend census header cell overflow");
+        cells += 8;
+      }
+      if (cells > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument(
+            "Ascend census grid exceeds native cell index range");
+      uint64_t bytes = (aligned ? 0 : 32) +
+                       checkedMulU64(cells, 8, "Ascend physical census bytes");
+      if (cells > getUInt64Or(metadata, "debug_max_census_cells", 0) ||
+          bytes > getUInt64Or(metadata, "debug_max_census_bytes", 0) ||
+          bytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw std::invalid_argument("Ascend census actual grid exceeds "
+                                    "physical cell/byte/index budgets");
+      compileRequest.options.recordCapacity =
+          static_cast<uint32_t>(aligned ? cells - 4 : cells);
+    }
+    if (runtimeMetadata.recordLayout == "gcu_site_census_v1" ||
+        compiledCensusLayout == "gcu_site_census_v1") {
+      if (compiledCensusLayout != "gcu_site_census_v1" ||
+          runtimeMetadata.recordLayout != compiledCensusLayout ||
+          getUInt32Or(metadata, "debug_census_version", 0) != 1 ||
+          getUInt32Or(metadata, "debug_record_size", 0) != 64 ||
+          !runtimeMetadata.hasLaunchGrid ||
+          runtimeMetadata.recordsPerInstance == 0)
+        throw std::invalid_argument(
+            "GCU census requires actual grid and matching compiler layout");
+      uint32_t compiledSites =
+          getUInt32Or(metadata, "debug_records_per_instance", 0);
+      py::handle censusSites = lookup(metadata, "debug_census_sites");
+      if (compiledSites == 0 || compiledSites > 128 ||
+          runtimeMetadata.recordsPerInstance != compiledSites || !censusSites ||
+          !py::isinstance<py::list>(censusSites) ||
+          py::len(censusSites) != compiledSites)
+        throw std::invalid_argument(
+            "GCU census runtime stride contradicts actual compiler sites");
+      uint64_t programs = launchGridProduct(runtimeMetadata);
+      uint64_t cells = checkedMulU64(
+          programs, runtimeMetadata.recordsPerInstance, "GCU census cells");
+      uint64_t bytes = 32 + checkedMulU64(cells, 64, "GCU census bytes");
+      if (programs == 0 || programs > std::numeric_limits<uint32_t>::max() ||
+          cells > getUInt64Or(metadata, "debug_max_census_cells", 0) ||
+          bytes > getUInt64Or(metadata, "debug_max_census_bytes", 0) ||
+          bytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw std::invalid_argument(
+            "GCU census actual grid exceeds cell/byte/index budget");
+      compileRequest.options.recordCapacity = static_cast<uint32_t>(cells);
+    }
+    if (runtimeMetadata.recordLayout == "ascend_actor_dynamic_v1" ||
+        getStringOr(metadata, "debug_record_layout", "") ==
+            "ascend_actor_dynamic_v1") {
+      const uint64_t actorCapacity =
+          getUInt64Or(metadata, "flagprism_ascend_trace_capacity", 0);
+      if (!actorCapacity ||
+          actorCapacity > (std::numeric_limits<uint32_t>::max() - 1) / 3)
+        throw std::invalid_argument(
+            "Ascend dynamic trace requires a valid per-actor capacity");
+      if (getStringOr(metadata, "debug_record_layout", "") !=
+              "ascend_actor_dynamic_v1" ||
+          runtimeMetadata.recordLayout != "ascend_actor_dynamic_v1")
+        throw std::invalid_argument(
+            "Ascend dynamic trace layout metadata is inconsistent");
+      if (getUInt32Or(metadata, "debug_record_size", 0) != 64)
+        throw std::invalid_argument(
+            "Ascend dynamic trace requires 64-byte records");
+      // TransferEngine allocates a 32-byte ring header plus 64-byte slots.
+      // Three actor headers and payload regions need 96 + 192*C bytes:
+      // total slot capacity must therefore be exactly 3*C + 1. Validate
+      // before any device allocation, even for stale/corrupted cached metadata.
+      if (getUInt64Or(metadata, "debug_record_capacity", 0) !=
+          3 * actorCapacity + 1)
+        throw std::invalid_argument(
+            "Ascend dynamic trace allocation capacity must equal "
+            "3 * per-actor capacity + 1; rebuild stale kernel metadata");
+    }
+    if (runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+        getStringOr(metadata, "debug_record_layout", "") ==
+            "gcu_first_last_timeline_v2") {
+      if (runtimeMetadata.recordLayout != "gcu_first_last_timeline_v2" ||
+          getStringOr(metadata, "debug_record_layout", "") !=
+              runtimeMetadata.recordLayout ||
+          getUInt32Or(metadata, "debug_dynamic_index_bits", 0) != 32)
+        throw std::invalid_argument(
+            "GCU first/last runtime contradicts compiler storage ABI");
+    }
+    if ((runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+         (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+          runtimeMetadata.recordLayout == "gcu_execution_phase_v5"))) {
+      for (const char *key :
+           {"debug_execution_version", "debug_record_size",
+            "debug_record_capacity", "debug_dynamic_storage_version",
+            "debug_dynamic_publisher_version", "debug_dynamic_slot_bytes",
+            "debug_execution_hidden_argument"}) {
+        auto value = lookup(metadata, key);
+        if (!value || !PyLong_CheckExact(value.ptr()))
+          throw std::invalid_argument(
+              std::string("GCU execution requires exact integer ") + key);
+      }
+      const auto capacity = getUInt32Or(metadata, "debug_record_capacity", 0);
+      if (getStringOr(metadata, "debug_record_layout", "") !=
+              runtimeMetadata.recordLayout ||
+          getUInt32Or(metadata, "debug_execution_version", 0) != 1 ||
+          getUInt32Or(metadata, "debug_record_size", 0) !=
+              ((runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+                runtimeMetadata.recordLayout == "gcu_execution_phase_v5")
+                   ? 48
+                   : 128) ||
+          !capacity || capacity > 16384 ||
+          getUInt32Or(metadata, "debug_dynamic_storage_version", 0) !=
+              (runtimeMetadata.recordLayout == "gcu_execution_phase_v5" ? 5
+               : (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+                  runtimeMetadata.recordLayout == "gcu_execution_phase_v5")
+                   ? 4
+                   : 3) ||
+          getUInt32Or(metadata, "debug_dynamic_publisher_version", 0) !=
+              (runtimeMetadata.recordLayout == "gcu_execution_phase_v5" ? 5
+               : (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+                  runtimeMetadata.recordLayout == "gcu_execution_phase_v5")
+                   ? 4
+                   : 3) ||
+          getUInt32Or(metadata, "debug_dynamic_slot_bytes", 0) !=
+              (runtimeMetadata.recordLayout == "gcu_execution_phase_v5" ? 64
+                                                                        : 32) +
+                  ((runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+                    runtimeMetadata.recordLayout == "gcu_execution_phase_v5")
+                       ? 48
+                       : 128) *
+                      capacity)
+        throw std::invalid_argument("GCU execution manifest/storage mismatch");
+    }
+    if ((runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+         (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+          runtimeMetadata.recordLayout == "gcu_execution_phase_v5")) ||
+        runtimeMetadata.recordLayout == "selected_dynamic_timeline_v1" ||
+        runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2" ||
+        runtimeMetadata.recordLayout == "ascend_actor_dynamic_v1") {
+      // Legacy snapshots retain their minimum allocation. Dynamic capacity is
+      // explicit and must not be silently raised by normalizeCompileRequest.
+      compileRequest.options.recordCapacity =
+          getUInt32Or(metadata, "debug_record_capacity", 1024);
+      if (compileRequest.options.recordCapacity == 0)
+        throw std::invalid_argument("dynamic trace capacity must be positive");
+    }
+    if (getUInt32Or(metadata, "debug_dynamic_index_bits", 0) == 32) {
+      // The bounded GCU writer uses signed pointer offsets and unsigned flat
+      // program ids. Validate the actual launch before allocating any buffer;
+      // compile-time selection alone cannot establish these runtime bounds.
+      const bool execution =
+          (runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+           (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+            runtimeMetadata.recordLayout == "gcu_execution_phase_v5"));
+      const bool anchored =
+          runtimeMetadata.recordLayout == "gcu_execution_phase_v5";
+      const bool compact =
+          anchored ||
+          (runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+           runtimeMetadata.recordLayout == "gcu_execution_phase_v5");
+      const uint32_t recordBytes = compact ? 48 : execution ? 128 : 64;
+      const bool firstLast = execution || runtimeMetadata.recordLayout ==
+                                              "gcu_first_last_timeline_v2";
+      if ((!firstLast &&
+           runtimeMetadata.recordLayout != "selected_dynamic_timeline_v1") ||
+          getStringOr(metadata, "debug_clock_carrier", "") !=
+              "llvm_i64_words" ||
+          getUInt32Or(metadata, "debug_record_size", 0) != recordBytes)
+        throw std::invalid_argument("bounded dynamic indexing requires "
+                                    "selected_dynamic_timeline_v1, 64-byte "
+                                    "records and llvm_i64_words clock carrier");
+      py::dict runtimeDict = runtimeMetadataValue.is_none()
+                                 ? py::dict()
+                                 : py::cast<py::dict>(runtimeMetadataValue);
+      py::handle grid = lookup(runtimeDict, "grid");
+      if (!grid || !py::isinstance<py::sequence>(grid))
+        throw std::invalid_argument(
+            "bounded dynamic indexing requires actual launch grid metadata");
+      auto dimensions = py::reinterpret_borrow<py::sequence>(grid);
+      if (dimensions.size() < 1 || dimensions.size() > 3)
+        throw std::invalid_argument(
+            "bounded dynamic launch grid requires one to three dimensions");
+      constexpr uint64_t signedLimit = std::numeric_limits<int32_t>::max();
+      if (runtimeMetadata.gridX > signedLimit ||
+          runtimeMetadata.gridY > signedLimit ||
+          runtimeMetadata.gridZ > signedLimit)
+        throw std::invalid_argument(
+            "bounded dynamic launch grid dimension exceeds INT32_MAX");
+      if (launchGridProduct(runtimeMetadata) >
+          std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument(
+            "bounded dynamic launch grid product exceeds UINT32_MAX");
+      const uint64_t bufferBytes =
+          (anchored ? 64 : 32) +
+          checkedMulU64(compileRequest.options.recordCapacity, recordBytes,
+                        "bounded dynamic record area");
+      if (bufferBytes > signedLimit)
+        throw std::invalid_argument(
+            "bounded dynamic trace buffer exceeds INT32_MAX pointer offsets");
+      if (firstLast) {
+        if (getStringOr(metadata, "debug_dynamic_program_policy", "") !=
+                "runtime_first_last" ||
+            getUInt32Or(metadata, "debug_dynamic_storage_version", 0) !=
+                (anchored    ? 5
+                 : compact   ? 4
+                 : execution ? 3
+                             : 2) ||
+            getUInt32Or(metadata, "debug_dynamic_publisher_version", 0) !=
+                (anchored    ? 5
+                 : compact   ? 4
+                 : execution ? 3
+                             : 2) ||
+            getUInt32Or(metadata, "debug_dynamic_slot_bytes", 0) !=
+                bufferBytes ||
+            !compileRequest.options.recordCapacity ||
+            compileRequest.options.recordCapacity > 16384 ||
+            launchGridProduct(runtimeMetadata) == 0 ||
+            launchGridProduct(runtimeMetadata) > signedLimit)
+          throw std::invalid_argument(
+              "GCU first/last manifest/storage mismatch");
+      } else {
+        if (!lookup(metadata, "debug_dynamic_selected_program"))
+          throw std::invalid_argument(
+              "bounded dynamic indexing requires an explicit selected program");
+        if (getUInt64Or(metadata, "debug_dynamic_selected_program", 0) >
+            signedLimit)
+          throw std::invalid_argument(
+              "bounded dynamic selected program exceeds INT32_MAX");
+      }
+      // A selected id outside the grid intentionally collects no records.
+      // Do not reject that supported ablation or silently narrow the id.
+    }
 
     DebugKernelArtifacts artifacts;
     bridge->attachKernelMetadata(compileRequest, artifacts, kernelMetadata);
     artifacts.metadataJson = getStringOr(metadata, "debug_metadata_json", "");
     artifacts.bufferPlan.recordSize = getUInt32Or(
         metadata, "debug_record_size", artifacts.bufferPlan.recordSize);
+    if (isAscendCensus(runtimeMetadata.recordLayout))
+      artifacts.bufferPlan.recordCapacity =
+          compileRequest.options.recordCapacity;
     uint64_t fullDumpPayloadBytesPerInstance =
         getUInt64Or(metadata, "debug_full_dump_payload_bytes_per_instance", 0);
     if (fullDumpPayloadBytesPerInstance != 0) {
@@ -607,10 +911,20 @@ public:
     bufferMeta.backendKind = parseBackendKind(compileRequest.backendName);
 
     prepared_.emplace(bridge->prepareOwnedLaunch(
-        artifacts, bufferMeta, runtimeMetadata, streamHandle));
+        artifacts, bufferMeta, runtimeMetadata, streamHandle, initialize));
+    initialized_ = initialize;
   }
 
-  ~PreparedLaunchHandle() { releaseInternal(); }
+  ~PreparedLaunchHandle() noexcept {
+    try {
+      releaseInternal();
+    } catch (const std::exception &error) {
+      // Python may destroy the handle while another SDK exception is active.
+      // Destructors must never replace that exception with std::terminate.
+      std::fprintf(stderr, "FlagPrism debugger handle cleanup: %s\n",
+                   error.what());
+    }
+  }
 
   uint64_t hiddenArgValue() const {
     ensurePrepared();
@@ -627,11 +941,37 @@ public:
     return toPyRuntimeMetadata(prepared_->request.runtimeMetadata);
   }
 
+  void initialize() {
+    ensurePrepared();
+    if (initialized_)
+      throw py::value_error("debugger launch initialization is not repeatable");
+    initialized_ =
+        true; // May submit writes before throwing; owner must retain.
+    prepared_->transferEngine->initHeader(prepared_->request.launchContext);
+  }
+
+  py::dict readRaw() {
+    ensurePrepared();
+    if (!initialized_)
+      throw py::value_error("debugger launch buffer was not initialized");
+    auto &context = prepared_->request.launchContext;
+    py::dict result =
+        toPyExportedRun(prepared_->transferEngine->syncExport(context));
+    if ((context.runtimeMetadata.recordLayout == "gcu_execution_timeline_v3" ||
+         (context.runtimeMetadata.recordLayout == "gcu_execution_phase_v4" ||
+          context.runtimeMetadata.recordLayout == "gcu_execution_phase_v5")) ||
+        context.runtimeMetadata.recordLayout == "gcu_first_last_timeline_v2") {
+      const auto *raw = static_cast<const char *>(context.hostBufferPtr);
+      std::string guard(raw - 64, 64);
+      guard.append(raw + context.bufferSize, 64);
+      result["readback_guard"] = py::bytes(guard);
+    }
+    return result;
+  }
+
   py::dict finish() {
     ensurePrepared();
-    DebugExportedRun run =
-        prepared_->transferEngine->syncExport(prepared_->request.launchContext);
-    py::dict exportedRun = toPyExportedRun(run);
+    py::dict exportedRun = readRaw();
     releaseInternal();
     return exportedRun;
   }
@@ -643,6 +983,9 @@ private:
     if (!prepared_.has_value()) {
       throw py::value_error("debugger launch handle is no longer active");
     }
+    if (releaseOutcomeUnknown_)
+      throw py::value_error(
+          "native release outcome is unknown; launch handle is quarantined");
   }
 
   void releaseInternal() {
@@ -650,12 +993,19 @@ private:
       return;
     }
     if (prepared_->transferEngine) {
-      prepared_->transferEngine->release(prepared_->request.launchContext);
+      try {
+        prepared_->transferEngine->release(prepared_->request.launchContext);
+      } catch (...) {
+        releaseOutcomeUnknown_ = true;
+        throw;
+      }
       prepared_->transferEngine.reset();
     }
     prepared_.reset();
   }
 
+  bool initialized_ = false;
+  bool releaseOutcomeUnknown_ = false;
   std::optional<PreparedDebugLaunch> prepared_;
 };
 
@@ -663,6 +1013,8 @@ private:
 
 void init_flagtree_debugger_runtime(py::module &&m) {
   py::class_<PreparedLaunchHandle>(m, "PreparedLaunchHandle")
+      .def("initialize", &PreparedLaunchHandle::initialize)
+      .def("read_raw", &PreparedLaunchHandle::readRaw)
       .def_property_readonly("hidden_arg_value",
                              &PreparedLaunchHandle::hiddenArgValue)
       .def_property_readonly("buffer_meta", &PreparedLaunchHandle::bufferMeta)
@@ -671,6 +1023,26 @@ void init_flagtree_debugger_runtime(py::module &&m) {
       .def("finish", &PreparedLaunchHandle::finish)
       .def("release", &PreparedLaunchHandle::release);
 
+  m.attr("GCU_EXECUTION_TIMELINE_VERSION") = 1;
+  m.attr("GCU_TIMELINE_STORAGE_VERSION") = 2;
+  m.attr("GCU_TIMELINE_PUBLISHER_VERSION") = 2;
+  m.attr("GCU_TIMELINE_CLOCK_IDENTITY_VERSION") = 1;
+  m.attr("GCU_TIMELINE_ALLOCATION_GUARD_VERSION") = 1;
+  m.def("allocate_timeline_launch", [](py::dict metadata, uint64_t streamHandle,
+                                       py::object runtimeMetadata) {
+    if (getStringOr(metadata, "debug_record_layout", "") !=
+            "gcu_first_last_timeline_v2" &&
+        getStringOr(metadata, "debug_record_layout", "") !=
+            "gcu_execution_timeline_v3" &&
+        getStringOr(metadata, "debug_record_layout", "") !=
+            "gcu_execution_phase_v4" &&
+        getStringOr(metadata, "debug_record_layout", "") !=
+            "gcu_execution_phase_v5")
+      throw py::value_error(
+          "Deferred timeline allocation requires GCU storage v2");
+    return std::make_unique<PreparedLaunchHandle>(metadata, streamHandle,
+                                                  runtimeMetadata, false);
+  });
   m.def(
       "prepare_launch",
       [](const py::dict &metadata, uint64_t streamHandle,

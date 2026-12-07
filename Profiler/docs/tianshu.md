@@ -1,12 +1,13 @@
 # Tianshu/CoreX Profiler
 
 FlagPrism exposes Tianshu as `backend="tianshu"` and accepts `corex` and
-`iluvatar` as backend aliases. The implementation has two layers:
+`iluvatar` as backend aliases. Choose the collection path for your question:
 
 1. The IR path reuses FlagPrism Debugger records for in-process summary and
    memory collection.
 2. The vendor path invokes ixKN outside the target process and imports its CSV
    export into `.vendor.json`.
+3. Detail uses the CoreX LLVM recorder to time selected sites inside a kernel.
 
 ## In-process IR collection
 
@@ -29,10 +30,18 @@ The CoreX transfer adapter loads the CUDA-compatible driver lazily. Set
 
 The hidden debug control pointer is passed only to kernels that contain dynamic
 records. The default Tianshu IR path records address summaries so it can report
-per-op read/write bytes. Device-cycle timeline is disabled until a Tianshu
-device timestamp instruction is confirmed; the in-process timeline therefore
-uses synchronized host launch bounds and labels them as host timing. Use ixKN
-for hardware duration, occupancy, instruction, and memory-throughput metrics.
+per-op read/write bytes. Its synchronized launch bounds are host timings.
+
+## Source-linked Detail
+
+```bash
+flagtree-profiler -b tianshu -n corex-detail --mode detail:level=1 workload.py
+```
+
+On BI-V150, Detail reads the device's `clock64` counter. Use level 2 for
+individual observation sites. The capture reports local device cycles;
+conversion to nanoseconds and alignment across execution units are uncalibrated.
+Open the capture using the [timeline guide](../README.md#capture-and-read-a-kernel-timeline).
 
 ## ixKN vendor collection
 

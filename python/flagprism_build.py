@@ -172,6 +172,21 @@ class FlagPrismBuildConfig:
             for source, destination in native_modules:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
+            source, target = native_modules[1]
+            sass = source.with_name("_sass.so")
+            target_sass = target.with_name(sass.name)
+            if sass.is_file():
+                shutil.copy2(sass, target_sass)
+            else:
+                target_sass.unlink(missing_ok=True)
+            for component in ("Debugger", "Profiler"):
+                name = component.lower()
+                destination = (self.root / component / "python" /
+                               f"flagtree_{name}" / "_bin")
+                for executable in (flagtree_root / name /
+                                   "_bin").glob("*-timeline"):
+                    destination.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(executable, destination / executable.name)
 
     def package_dirs(self) -> tuple[tuple[str, str], ...]:
         if not self.enabled:

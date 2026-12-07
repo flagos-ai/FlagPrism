@@ -491,11 +491,10 @@ void dumpKernelMetricTrace(
         &streamTraceEvents,
     std::ostream &os) {
   json object = {{"displayTimeUnit", "us"}, {"traceEvents", json::array()}};
-  object["traceEvents"].push_back(
-      {{"name", "process_name"},
-       {"ph", "M"},
-       {"pid", 0},
-       {"args", {{"name", "FlagTree Profiler CANN"}}}});
+  object["traceEvents"].push_back({{"name", "process_name"},
+                                   {"ph", "M"},
+                                   {"pid", 0},
+                                   {"args", {{"name", "FlagTree Profiler"}}}});
   std::set<size_t> namedStreamIds;
 
   for (auto const &[streamId, events] : streamTraceEvents) {
