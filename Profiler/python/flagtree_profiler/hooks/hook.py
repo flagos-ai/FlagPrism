@@ -11,13 +11,13 @@ RecordingHook = getattr(_flagprism, "RecordingHook", object)
 
 
 class RecordingAllocator(RecordingHook):
-    """Validate the compiled scratch layout and allocate from the same recording session."""
+    """Check the launch and allocate the buffer this kernel needs for its profiling records."""
 
     def allocate_for_launch(self, metadata, function, grid, stream):
         mode = getattr(metadata, "instrumentation_mode", None)
         if not mode or getattr(self, "recording_mode", None) != mode:
             raise RuntimeError(
-                "This kernel requires an active FlagPrism allocator for its compiled recording mode"
+                "Start FlagPrism in the mode used to compile this kernel before launching it"
             )
         size = metadata.profile_scratch_size
         alignment = metadata.profile_scratch_align

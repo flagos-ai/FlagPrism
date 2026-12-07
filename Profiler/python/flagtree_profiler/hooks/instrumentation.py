@@ -64,7 +64,7 @@ class CudaAllocator(RecordingAllocator):
         metadata = self.instrumentation_hook.observation_metadata.get(function)
         if metadata is None:
             raise RuntimeError(
-                'NVIDIA census preallocation requires actual function metadata'
+                'NVIDIA census needs the profiling metadata for this kernel before allocating its buffer'
             )
         compiler = metadata.get('compiler_metadata') or {}
         if (type(scratch_size) is not int or scratch_size < 0
@@ -74,13 +74,14 @@ class CudaAllocator(RecordingAllocator):
                 or alignment
                 != self.instrumentation_hook.profile_buffer_alignment):
             raise RuntimeError(
-                'NVIDIA census preallocation contradicts compiler scratch ABI')
-        # Geometry validation belongs to the common descriptor builder; do not
-        # derive the source-site count from the padded allocation size.
+                'The buffer size, alignment, or CTA count does not match the NVIDIA census configuration for this kernel'
+            )
+        # Use the compiled list of probe locations. The buffer size includes padding.
         if (not isinstance(grid, (list, tuple)) or len(grid) != 3
                 or any(type(value) is not int or value < 0 for value in grid)):
             raise RuntimeError(
-                'NVIDIA census preallocation requires actual launch geometry')
+                'NVIDIA census needs three nonnegative integers for the launch grid'
+            )
         size = prod(grid) * num_ctas * scratch_size
         allocated = max((size + alignment - 1) // alignment * alignment,
                         self.instrumentation_hook.profile_buffer_size)
@@ -100,7 +101,7 @@ class CudaAllocator(RecordingAllocator):
             self._census_admission.set(None)
             if admitted != (size, alignment):
                 raise RuntimeError(
-                    'NVIDIA census requires launch admission before profiling scratch allocation'
+                    'NVIDIA census must verify the buffer size and alignment for this launch before allocation'
                 )
         if alignment != self.instrumentation_hook.profile_buffer_alignment:
             raise RuntimeError(
@@ -148,7 +149,7 @@ class Instrumentation(RecordingHook):
             self.manager[ir](pm)
 
     def transform_optimized_llvm(self, llvm_text, metadata):
-        """Text callback after optimization; never an MLIR pass manager hook."""
+        """Apply the profiler to the optimized LLVM IR and mark kernels that need a recording buffer."""
         callback = self.manager.get("optimized_llvm")
         result = callback(llvm_text,
                           metadata) if callback is not None else llvm_text
@@ -343,6 +344,7 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             self._init_timeline()
 
     def _recording_mode(self):
+        """Include probe settings in the cache key so different recordings can use different binaries."""
         mode = str(self.mode)
         if self.automatic:
             mode += (
@@ -475,22 +477,18 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         original_run = JITFunction.run
 
         instrumentation_hook = self
-        # Each closure owns one activation epoch. Reactivating this hook must
-        # never revive an older closure retained by a third-party wrapper.
+        # Keep a separate switch for each session. Starting a new session must leave old wrappers disabled.
         run_activation = {'enabled': False}
 
         @functools.wraps(original_run)
         def instrumented_run(jit_function, *args, **kwargs):
-            # A third-party wrapper may still retain this closure after our
-            # session ends. Disabled wrappers are transparent and never inject
-            # options for compiler passes/allocators that have been removed.
+            # Another tool may still call this wrapper after profiling stops.
             if not run_activation['enabled']:
                 return original_run(jit_function, *args, **kwargs)
             if instrumentation_hook.timeline:
-                # Reject host-thread sharing before compiler/allocator effects.
+                # Check the calling thread before compiling the kernel or allocating a buffer.
                 instrumentation_hook.timeline_pool._check_thread()
-            # Own the shared scratch allocator before compilation/allocation,
-            # not just after the launcher has already chosen a device buffer.
+            # Serialize profiled launches because they share the recording allocator.
             locked = instrumentation_hook.capture_observations
             if locked:
                 import torch
@@ -537,14 +535,12 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         if self._compiler.instrumentation is self._installed_instrumentation:
             self._compiler.instrumentation = self._previous_instrumentation
 
-        # No runtime instrumentation hook is active anymore
         set_instrumentation_off()
 
-        # Restore original JIT function run method
         if JITFunction.run is self._installed_run:
             JITFunction.run = self._previous_run
 
-        # Retained kernels can only reuse scratch from an active matching session.
+        # A cached kernel may run again after this session ends. Disable this allocator first.
         self.allocator.recording_mode = None
         if _allocation._profile_allocator.get() is self.allocator:
             _allocation.set_profile_allocator(self._previous_allocator)

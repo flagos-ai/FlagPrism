@@ -1,4 +1,4 @@
-"""Late GCU recorder bridge; the native tool consumes actual SDK execution IR."""
+"""Add profiling instructions to the GCU IR produced by the SDK compiler."""
 from functools import lru_cache
 import hashlib
 import json
@@ -193,6 +193,7 @@ def _supports_loop_unroll(compiler):
                                 errors="replace",
                                 timeout=60)
     except (OSError, subprocess.SubprocessError):
+        # Keep the option unless the SDK explicitly reports that it is unknown.
         return True
     return "Unknown command line argument '-scf-loop-unroll'" not in result.stderr
 
@@ -249,7 +250,7 @@ def transform_compiler_artifact(stage, value, metadata, options):
             "FlagPrism execution timeline requires the GCU300 SDK")
     if stage in ("print_debug_info", "gcuir_print_passes"):
         metadata["gcu_source_location_provenance"] = "compiler_location_chain"
-        # Earlier FlagTree GCU bridges take the same request as a pass list.
+        # Older FlagTree versions expect the option in a list of compiler passes.
         return True if stage == "print_debug_info" else [
             *value, "mlir-print-debuginfo"
         ]

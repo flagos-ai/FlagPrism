@@ -797,7 +797,7 @@ def run_ttadapter_debug_passes_if_needed(mod, metadata: dict) -> None:
 def run_compiler_event(event) -> None:
     metadata = event.metadata
     if event.phase == "post_override" and event.ir_kind == "ttir":
-        # A compiled kernel does not own the next JIT call's instrumentation mode.
+        # Use this kernel's debug mode for this compilation only.
         run_ttir_debug_passes_if_needed(event.module,
                                         metadata,
                                         mode=metadata.get(

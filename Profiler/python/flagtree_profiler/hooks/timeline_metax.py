@@ -1,4 +1,4 @@
-"""MetaX instruments optimized LLVM and uses host scratch admission."""
+"""Insert MetaX timeline probes into optimized LLVM IR."""
 from .instrumentation import Instrumentation
 
 from .timeline_llvm import LLVMTimelineHook, _replace
@@ -20,7 +20,7 @@ class MetaxTimelineHook(LLVMTimelineHook):
 
         if getattr(MACABackend, 'optimized_llvm_transform_version', None) != 1:
             raise RuntimeError(
-                'MetaX Detail requires FlagTree optimized LLVM transform ABI v1'
+                'MetaX Detail requires a FlagTree build that lets FlagPrism modify optimized LLVM IR (version 1)'
             )
         _replace(stack, MACABackend, 'instrumentation',
                  Instrumentation({"optimized_llvm": self._late_transform}))

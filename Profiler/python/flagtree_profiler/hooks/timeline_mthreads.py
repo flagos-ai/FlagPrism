@@ -1,4 +1,4 @@
-"""Attach the shared record plan to the MUSA LLVM stage and launch ABI."""
+"""Add timeline probes to MUSA kernels and pass the recording buffer at launch."""
 
 import functools
 import hashlib
@@ -15,7 +15,7 @@ class MthreadsLLVMTransform(MetaxLLVMTransform):
     recorder_backend = "mthreads"
 
     def __init__(self, *args, **kwargs):
-        # Publish immediately to keep timestamps live across fewer regions.
+        # Write each timestamp immediately so it spends less time in a register.
         kwargs.setdefault("record_batch_size", 1)
         super().__init__(*args, **kwargs)
 
@@ -79,7 +79,8 @@ class MthreadsTimelineHook(LLVMTimelineHook):
 
         if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 2:
             raise RuntimeError(
-                "MUSA Detail needs the FlagPrism profile scratch launcher")
+                "MUSA Detail requires a FlagTree launcher that accepts a recording buffer for each launch (version 2)"
+            )
         self._install_llvm_stage(
             stack,
             mode,

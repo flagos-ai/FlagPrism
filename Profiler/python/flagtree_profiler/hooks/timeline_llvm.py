@@ -1,4 +1,4 @@
-"""Shared compilation and launch lifecycle for LLVM Detail recorders."""
+"""Compile and launch kernels for backends that add Detail probes to LLVM IR."""
 import functools
 import hashlib
 import json
@@ -199,7 +199,8 @@ class LLVMTimelineHook(LateTimelineHook):
         owner = capture['owner']
         raw = (directory / capture['raw_file']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != capture['raw_sha256']:
-            raise RuntimeError(self.recorder_backend + ' retained raw changed')
+            raise RuntimeError(self.recorder_backend +
+                               ' timeline data no longer matches its checksum')
         if owner['submission_outcome'] == 'returned':
             canonical = self._canonicalize(raw,
                                            owner=owner,
@@ -227,7 +228,6 @@ class LLVMTimelineHook(LateTimelineHook):
             capture['capture_status'] = 'aborted'
         prefix = Path('captures') / identity
         from ..timeline_capture_store import persist_capture
-        # The original helper updates the common capture ledger and preserves its raw bindings.
         persist_capture(directory, str(prefix.with_suffix('.json')), capture)
         self._timeline_rows.append(
             dict(invocation_id=identity,

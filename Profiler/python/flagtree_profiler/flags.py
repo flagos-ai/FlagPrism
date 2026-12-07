@@ -8,7 +8,7 @@ _launch_mode = local()
 
 
 def run_with_instrumentation(run, jit, args, kwargs):
-    # Older hosts also read the public option directly.
+    # The compiler callback reads the mode from this thread. Older FlagTree versions read it from kwargs.
     previous = getattr(_launch_mode, "value", None)
     _launch_mode.value = kwargs["instrumentation_mode"]
     try:
