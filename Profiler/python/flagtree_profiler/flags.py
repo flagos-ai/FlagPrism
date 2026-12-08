@@ -2,6 +2,27 @@
 This file contains the global flags used by FlagTree Profiler.
 """
 
+from threading import local
+
+_launch_mode = local()
+
+
+def run_with_instrumentation(run, jit, args, kwargs):
+    # The compiler callback reads the mode from this thread. Older FlagTree versions read it from kwargs.
+    previous = getattr(_launch_mode, "value", None)
+    _launch_mode.value = kwargs["instrumentation_mode"]
+    try:
+        return run(jit, *args, **kwargs)
+    finally:
+        _launch_mode.value = previous
+
+
+def apply_compile_options(options):
+    mode = getattr(_launch_mode, "value", None)
+    if mode is not None:
+        options["instrumentation_mode"] = mode
+
+
 # Whether to enable profiling. Default is False.
 profiling_on = False
 # Whether instrumentation is enabled. Default is False.

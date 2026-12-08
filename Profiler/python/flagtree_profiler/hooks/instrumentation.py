@@ -22,12 +22,12 @@ except ImportError:
 from triton._C.libtriton import passes as triton_passes
 from triton.compiler import LazyDict
 from triton.runtime.jit import JITFunction
-from triton.runtime._allocation import set_profile_allocator, NullAllocator
+from triton.runtime import _allocation
 from triton.backends import backends
 
-from .hook import Hook, HookManager
+from .hook import Hook, HookManager, RecordingAllocator, RecordingHook
 from .timeline import TimelineInstrumentationMixin
-from ..flags import set_instrumentation_on, set_instrumentation_off
+from ..flags import run_with_instrumentation, set_instrumentation_on, set_instrumentation_off
 from .. import mode
 from ..native import compiler_binding, runtime_binding
 
@@ -41,7 +41,7 @@ AUTOMATIC_INVENTORY_VERSION = 2
 AUTOMATIC_SELECTION_POLICY_VERSION = 2
 
 
-class CudaAllocator:
+class CudaAllocator(RecordingAllocator):
 
     def __init__(self, instrumentation_hook):
         self.instrumentation_hook = instrumentation_hook
@@ -64,7 +64,7 @@ class CudaAllocator:
         metadata = self.instrumentation_hook.observation_metadata.get(function)
         if metadata is None:
             raise RuntimeError(
-                'NVIDIA census preallocation requires actual function metadata'
+                'NVIDIA census needs the profiling metadata for this kernel before allocating its buffer'
             )
         compiler = metadata.get('compiler_metadata') or {}
         if (type(scratch_size) is not int or scratch_size < 0
@@ -74,13 +74,14 @@ class CudaAllocator:
                 or alignment
                 != self.instrumentation_hook.profile_buffer_alignment):
             raise RuntimeError(
-                'NVIDIA census preallocation contradicts compiler scratch ABI')
-        # Geometry validation belongs to the common descriptor builder; do not
-        # derive the source-site count from the padded allocation size.
+                'The buffer size, alignment, or CTA count does not match the NVIDIA census configuration for this kernel'
+            )
+        # Use the compiled list of probe locations. The buffer size includes padding.
         if (not isinstance(grid, (list, tuple)) or len(grid) != 3
                 or any(type(value) is not int or value < 0 for value in grid)):
             raise RuntimeError(
-                'NVIDIA census preallocation requires actual launch geometry')
+                'NVIDIA census needs three nonnegative integers for the launch grid'
+            )
         size = prod(grid) * num_ctas * scratch_size
         allocated = max((size + alignment - 1) // alignment * alignment,
                         self.instrumentation_hook.profile_buffer_size)
@@ -100,7 +101,7 @@ class CudaAllocator:
             self._census_admission.set(None)
             if admitted != (size, alignment):
                 raise RuntimeError(
-                    'NVIDIA census requires launch admission before profiling scratch allocation'
+                    'NVIDIA census must verify the buffer size and alignment for this launch before allocation'
                 )
         if alignment != self.instrumentation_hook.profile_buffer_alignment:
             raise RuntimeError(
@@ -132,7 +133,7 @@ class CudaAllocator:
         return buffer
 
 
-class Instrumentation:
+class Instrumentation(RecordingHook):
 
     def __init__(self, ir_map: Dict[str, Any]):
         self.manager = ir_map
@@ -148,14 +149,15 @@ class Instrumentation:
             self.manager[ir](pm)
 
     def transform_optimized_llvm(self, llvm_text, metadata):
-        """Text callback after optimization; never an MLIR pass manager hook."""
+        """Apply the profiler to the optimized LLVM IR and mark kernels that need a recording buffer."""
         callback = self.manager.get("optimized_llvm")
-        if callback is None:
-            return llvm_text
-        result = callback(llvm_text, metadata)
+        result = callback(llvm_text,
+                          metadata) if callback is not None else llvm_text
         if not isinstance(result, str) or not result.strip():
             raise RuntimeError(
                 "Optimized LLVM callback must return nonempty text")
+        if metadata.get("profile_scratch_size", 0) > 0:
+            metadata["flagprism_recorded"] = True
         return result
 
     def load_dialects(self, ctx):
@@ -341,6 +343,25 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         if self.timeline:
             self._init_timeline()
 
+    def _recording_mode(self):
+        """Include probe settings in the cache key so different recordings can use different binaries."""
+        mode = str(self.mode)
+        if self.automatic:
+            mode += (
+                f":automatic={AUTOMATIC_INVENTORY_VERSION}:control_policy={AUTOMATIC_SELECTION_POLICY_VERSION}"
+                f":source_metadata=1:max_sites={self.max_sites}")
+        if self.census:
+            mode += ":source_census=1:partition_observers=2"
+        if self.timeline:
+            mode += (getattr(
+                self, "timeline_cache_options",
+                ":timeline_timer=1:timeline_record=3:timeline_storage=1:timeline_plan=1:timeline_boundary=3:timeline_marker=1"
+            ) + ":deps=" + self._timeline_cache_key)
+        if self.selected_programs is not None:
+            mode += ":selected_programs=" + ",".join(
+                map(str, self.selected_programs))
+        return mode
+
     def activate(self):
         if InstrumentationHook.active_count > 0:
             raise RuntimeError(
@@ -374,20 +395,13 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                     'Timeline hook is not yet implemented on this backend')
             self._timeline_cache_key = self._timeline_fingerprint()
 
-        InstrumentationHook.active_count += 1
-        self._activated = True
-
-        set_instrumentation_on()
+        recording_mode = self._recording_mode()
 
         device = triton.runtime.driver.active.get_current_device()
         max_shared_mem = triton.runtime.driver.active.utils.get_device_properties(
             device)["max_shared_mem"]
         backend_name = _get_backend_name()
         self.capture_observations = backend_name == "nvidia" and not self.timeline
-        if self.capture_observations:
-            profiler_native.set_raw_capture_enabled(True)
-            profiler_native.set_observation_programs(self.selected_programs
-                                                     or [])
 
         def to_llvmir_passes(pm):
             if self.selected_programs is not None:
@@ -435,7 +449,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             else:
                 triton_proton.add_automatic_proton_scopes(pm, self.max_sites)
 
-        backends[backend_name].compiler.instrumentation = Instrumentation({
+        self._compiler = backends[backend_name].compiler
+        self._previous_instrumentation = self._compiler.instrumentation
+        self._installed_instrumentation = Instrumentation({
             "ttgpuir_complete":
             automatic_scopes,
             "ttgpuir_to_llvmir":
@@ -444,29 +460,35 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             lambda pm: to_llvm_passes(pm),
         })
 
-        # Set up the profiling allocator
-        set_profile_allocator(self.allocator)
+        self._previous_allocator = _allocation._profile_allocator.get()
+        if self.capture_observations:
+            profiler_native.set_observation_programs(self.selected_programs
+                                                     or [])
+            try:
+                profiler_native.set_raw_capture_enabled(True)
+            except BaseException:
+                profiler_native.set_observation_programs([])
+                raise
+
+        self._compiler.instrumentation = self._installed_instrumentation
+        self.allocator.recording_mode = recording_mode
+        _allocation.set_profile_allocator(self.allocator)
 
         original_run = JITFunction.run
 
-        original_mode = self.mode
         instrumentation_hook = self
-        # Each closure owns one activation epoch. Reactivating this hook must
-        # never revive an older closure retained by a third-party wrapper.
+        # Keep a separate switch for each session. Starting a new session must leave old wrappers disabled.
         run_activation = {'enabled': False}
 
         @functools.wraps(original_run)
         def instrumented_run(jit_function, *args, **kwargs):
-            # A third-party wrapper may still retain this closure after our
-            # session ends. Disabled wrappers are transparent and never inject
-            # options for compiler passes/allocators that have been removed.
+            # Another tool may still call this wrapper after profiling stops.
             if not run_activation['enabled']:
                 return original_run(jit_function, *args, **kwargs)
             if instrumentation_hook.timeline:
-                # Reject host-thread sharing before compiler/allocator effects.
+                # Check the calling thread before compiling the kernel or allocating a buffer.
                 instrumentation_hook.timeline_pool._check_thread()
-            # Own the shared scratch allocator before compilation/allocation,
-            # not just after the launcher has already chosen a device buffer.
+            # Serialize profiled launches because they share the recording allocator.
             locked = instrumentation_hook.capture_observations
             if locked:
                 import torch
@@ -481,23 +503,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
                     'Concurrent NVIDIA instrumented JIT launches are unsupported'
                 )
             try:
-                kwargs["instrumentation_mode"] = str(original_mode)
-                if instrumentation_hook.automatic:
-                    kwargs[
-                        "instrumentation_mode"] += f':automatic={AUTOMATIC_INVENTORY_VERSION}:control_policy={AUTOMATIC_SELECTION_POLICY_VERSION}:source_metadata=1:max_sites={instrumentation_hook.max_sites}'
-                if instrumentation_hook.census:
-                    kwargs[
-                        'instrumentation_mode'] += ':source_census=1:partition_observers=2'
-                if instrumentation_hook.timeline:
-                    kwargs['instrumentation_mode'] += (getattr(
-                        instrumentation_hook, 'timeline_cache_options',
-                        ':timeline_timer=1:timeline_record=3:timeline_storage=1:timeline_plan=1:timeline_boundary=3:timeline_marker=1'
-                    ) + ':deps=' + instrumentation_hook._timeline_cache_key)
-                if instrumentation_hook.selected_programs is not None:
-                    kwargs[
-                        "instrumentation_mode"] += ':selected_programs=' + ','.join(
-                            map(str, instrumentation_hook.selected_programs))
-                return original_run(jit_function, *args, **kwargs)
+                kwargs["instrumentation_mode"] = recording_mode
+                return run_with_instrumentation(original_run, jit_function,
+                                                args, kwargs)
             except BaseException as error:
                 if instrumentation_hook.timeline:
                     instrumentation_hook._timeline_abort(error)
@@ -511,6 +519,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         self._run_activation = run_activation
         run_activation['enabled'] = True
         JITFunction.run = instrumented_run
+        set_instrumentation_on()
+        InstrumentationHook.active_count += 1
+        self._activated = True
 
     def deactivate(self):
         if self._run_activation is not None:
@@ -521,20 +532,18 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
         self._activated = False
         InstrumentationHook.active_count -= 1
 
-        backend_name = _get_backend_name()
+        if self._compiler.instrumentation is self._installed_instrumentation:
+            self._compiler.instrumentation = self._previous_instrumentation
 
-        # No instrumentation passes are registered anymore
-        backends[backend_name].compiler.instrumentation = {}
-
-        # No runtime instrumentation hook is active anymore
         set_instrumentation_off()
 
-        # Restore original JIT function run method
         if JITFunction.run is self._installed_run:
             JITFunction.run = self._previous_run
 
-        # Reset profile allocator
-        set_profile_allocator(NullAllocator())
+        # A cached kernel may run again after this session ends. Disable this allocator first.
+        self.allocator.recording_mode = None
+        if _allocation._profile_allocator.get() is self.allocator:
+            _allocation.set_profile_allocator(self._previous_allocator)
 
         # Reset host memory for external processing
         if InstrumentationHook.enable_host_buffer or self.capture_observations:
