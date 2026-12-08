@@ -8,9 +8,10 @@ import json
 import flagtree.profiler as profiler
 import pathlib
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 import pytest
 import triton
-from flagtree.profiler.hooks.hook import HookManager
+from flagtree.profiler.hooks.hook import HookManager, RecordingAllocator
 from flagtree.profiler.hooks.launch import LaunchHook
 from flagtree.profiler.hooks.instrumentation import InstrumentationHook
 
@@ -171,6 +172,61 @@ def test_hook_manager(tmp_path: pathlib.Path):
     assert HookManager.session_hooks[2][HookManager.active_hooks[1]] is True
     HookManager.unregister()
     assert len(HookManager.active_hooks) == 0
+
+
+@pytest.fixture
+def recording_allocator():
+    calls = Mock()
+
+    class Allocator(RecordingAllocator):
+
+        def validate_launch(self, **kwargs):
+            calls.validate_launch(**kwargs)
+
+        def __call__(self, size, alignment, stream):
+            return calls.allocate(size, alignment, stream)
+
+    return Allocator(), calls
+
+
+@pytest.mark.parametrize("compiled, active", [
+    pytest.param(None, "detail", id="missing"),
+    pytest.param("", "", id="empty"),
+    pytest.param("detail", "other", id="mismatched"),
+    pytest.param("detail", None, id="deactivated"),
+])
+def test_recording_allocator_rejects_mode_before_allocation(
+        recording_allocator, compiled, active):
+    allocator, calls = recording_allocator
+    allocator.recording_mode = active
+    metadata = SimpleNamespace(profile_scratch_size=32,
+                               profile_scratch_align=16,
+                               num_ctas=2)
+    if compiled is not None:
+        metadata.instrumentation_mode = compiled
+    with pytest.raises(RuntimeError, match="mode used to compile this kernel"):
+        allocator.allocate_for_launch(metadata, 5, (2, 3, 4), 7)
+    assert calls.mock_calls == []
+
+
+def test_recording_allocator_allocates_for_every_cta(recording_allocator):
+    allocator, calls = recording_allocator
+    allocator.recording_mode = "detail"
+    metadata = SimpleNamespace(instrumentation_mode="detail",
+                               profile_scratch_size=32,
+                               profile_scratch_align=16,
+                               num_ctas=2)
+    buffer = allocator.allocate_for_launch(metadata, 5, (2, 3, 4), 7)
+    assert calls.mock_calls == [
+        call.validate_launch(function=5,
+                             grid=(2, 3, 4),
+                             scratch_size=32,
+                             alignment=16,
+                             num_ctas=2,
+                             stream=7),
+        call.allocate(2 * 3 * 4 * 2 * 32, 16, 7),
+    ]
+    assert buffer is calls.allocate.return_value
 
 
 def test_scope_metrics(tmp_path: pathlib.Path):
