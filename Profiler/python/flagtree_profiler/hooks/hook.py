@@ -2,8 +2,33 @@ from triton.compiler import LazyDict
 from abc import abstractmethod
 from typing import Dict, Any, Optional
 from collections import defaultdict
+from math import prod
 import sys
 import triton.knobs as knobs
+from flagtree import _flagprism
+
+RecordingHook = getattr(_flagprism, "RecordingHook", object)
+
+
+class RecordingAllocator(RecordingHook):
+    """Check the launch and allocate the buffer this kernel needs for its profiling records."""
+
+    def allocate_for_launch(self, metadata, function, grid, stream):
+        mode = getattr(metadata, "instrumentation_mode", None)
+        if not mode or getattr(self, "recording_mode", None) != mode:
+            raise RuntimeError(
+                "Start FlagPrism in the mode used to compile this kernel before launching it"
+            )
+        size = metadata.profile_scratch_size
+        alignment = metadata.profile_scratch_align
+        num_ctas = getattr(metadata, "num_ctas", 1)
+        self.validate_launch(function=function,
+                             grid=grid,
+                             scratch_size=size,
+                             alignment=alignment,
+                             num_ctas=num_ctas,
+                             stream=stream)
+        return self(prod(grid) * num_ctas * size, alignment, stream)
 
 
 class Hook:

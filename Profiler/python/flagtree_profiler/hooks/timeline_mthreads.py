@@ -1,4 +1,4 @@
-"""Attach the shared record plan to the MUSA LLVM stage and launch ABI."""
+"""Add timeline probes to MUSA kernels and pass the recording buffer at launch."""
 
 import functools
 import hashlib
@@ -15,7 +15,7 @@ class MthreadsLLVMTransform(MetaxLLVMTransform):
     recorder_backend = "mthreads"
 
     def __init__(self, *args, **kwargs):
-        # Publish immediately to keep timestamps live across fewer regions.
+        # Write each timestamp immediately so it spends less time in a register.
         kwargs.setdefault("record_batch_size", 1)
         super().__init__(*args, **kwargs)
 
@@ -77,9 +77,10 @@ class MthreadsTimelineHook(LLVMTimelineHook):
         from triton.backends.mthreads.compiler import MUSABackend
         from triton.backends.mthreads.driver import MusaLauncher
 
-        if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 1:
+        if getattr(MusaLauncher, "flagprism_profile_scratch_abi", None) != 2:
             raise RuntimeError(
-                "MUSA Detail needs the FlagPrism profile scratch launcher")
+                "MUSA Detail requires a FlagTree launcher that accepts a recording buffer for each launch (version 2)"
+            )
         self._install_llvm_stage(
             stack,
             mode,
@@ -105,10 +106,9 @@ class MthreadsTimelineHook(LLVMTimelineHook):
                                            num_ctas=metadata.num_ctas,
                                            stream=stream)
             pointer = self.allocator(math.prod(grid) * size, alignment, stream)
-            try:
-                launcher._set_profile_scratch(pointer or 0)
-                return previous_launch(launcher, *launch_args, **kwargs)
-            finally:
-                launcher._set_profile_scratch(0)
+            return previous_launch(launcher,
+                                   *launch_args,
+                                   _flagprism_profile_scratch=pointer or 0,
+                                   **kwargs)
 
         _replace(stack, MusaLauncher, '__call__', launch)

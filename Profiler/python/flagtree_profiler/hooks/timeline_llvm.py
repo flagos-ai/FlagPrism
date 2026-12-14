@@ -1,4 +1,4 @@
-"""Shared compilation and launch lifecycle for LLVM Detail recorders."""
+"""Compile and launch kernels for backends that add Detail probes to LLVM IR."""
 import functools
 import hashlib
 import json
@@ -68,7 +68,7 @@ class LLVMTimelineHook(LateTimelineHook):
 
     def activate(self):
         from triton.runtime.jit import JITFunction
-        from ..flags import set_instrumentation_on
+        from ..flags import run_with_instrumentation, set_instrumentation_on
 
         if InstrumentationHook.active_count:
             raise RuntimeError('Another instrumentation backend is active')
@@ -85,7 +85,8 @@ class LLVMTimelineHook(LateTimelineHook):
             self.timeline_pool._check_thread()
             kwargs['instrumentation_mode'] = mode
             try:
-                return previous_run(jit, *args, **kwargs)
+                return run_with_instrumentation(previous_run, jit, args,
+                                                kwargs)
             except BaseException as error:
                 self._timeline_abort(error)
                 raise
@@ -100,6 +101,8 @@ class LLVMTimelineHook(LateTimelineHook):
                     if _allocation._profile_allocator.get() is self.allocator:
                         _allocation.set_profile_allocator(previous_allocator)
 
+                self.allocator.recording_mode = mode
+                stack.callback(setattr, self.allocator, "recording_mode", None)
                 _allocation.set_profile_allocator(self.allocator)
                 stack.callback(restore_allocator)
             _replace(stack, JITFunction, 'run', run)
@@ -196,7 +199,8 @@ class LLVMTimelineHook(LateTimelineHook):
         owner = capture['owner']
         raw = (directory / capture['raw_file']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != capture['raw_sha256']:
-            raise RuntimeError(self.recorder_backend + ' retained raw changed')
+            raise RuntimeError(self.recorder_backend +
+                               ' timeline data no longer matches its checksum')
         if owner['submission_outcome'] == 'returned':
             canonical = self._canonicalize(raw,
                                            owner=owner,
@@ -224,7 +228,6 @@ class LLVMTimelineHook(LateTimelineHook):
             capture['capture_status'] = 'aborted'
         prefix = Path('captures') / identity
         from ..timeline_capture_store import persist_capture
-        # The original helper updates the common capture ledger and preserves its raw bindings.
         persist_capture(directory, str(prefix.with_suffix('.json')), capture)
         self._timeline_rows.append(
             dict(invocation_id=identity,

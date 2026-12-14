@@ -1,4 +1,5 @@
-"""Late GCU recorder bridge; the native tool consumes actual SDK execution IR."""
+"""Add profiling instructions to the GCU IR produced by the SDK compiler."""
+from functools import lru_cache
 import hashlib
 import json
 import struct
@@ -182,6 +183,21 @@ def prepare_ttir(module, metadata, request, binding):
         debug_execution_tool_identity=identity)
 
 
+@lru_cache(maxsize=1)
+def _supports_loop_unroll(compiler):
+    try:
+        result = subprocess.run([compiler, "-scf-loop-unroll"],
+                                input="module {}\n",
+                                capture_output=True,
+                                text=True,
+                                errors="replace",
+                                timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        # Keep the option unless the SDK explicitly reports that it is unknown.
+        return True
+    return "Unknown command line argument '-scf-loop-unroll'" not in result.stderr
+
+
 def transform_compiler_artifact(stage, value, metadata, options):
     execution_timeline = metadata.get("debug_execution_version") == 1
     sdk_clock = metadata.get(
@@ -221,14 +237,23 @@ def transform_compiler_artifact(stage, value, metadata, options):
                 "tool_sha256"]
             libraries["flagprism_clock_identity"] = identity["file"]
         return list(libraries.items())
+    if stage == "lowering_passes" and options.arch == "gcu300":
+        from triton.backends.enflame import toolkit
+
+        if not _supports_loop_unroll(
+                Path(toolkit.TOOLKIT_PATH) / "gcu-compiler-opt"):
+            value = [entry for entry in value if entry != "-scf-loop-unroll"]
     if not execution_timeline:
         return value
     if options.arch != "gcu300":
         raise RuntimeError(
             "FlagPrism execution timeline requires the GCU300 SDK")
-    if stage == "gcuir_print_passes":
+    if stage in ("print_debug_info", "gcuir_print_passes"):
         metadata["gcu_source_location_provenance"] = "compiler_location_chain"
-        return [*value, "mlir-print-debuginfo"]
+        # Older FlagTree versions expect the option in a list of compiler passes.
+        return True if stage == "print_debug_info" else [
+            *value, "mlir-print-debuginfo"
+        ]
     if stage == "gcuir":
         return rewrite_execution_ir(value, metadata)
     if stage == "lowering_passes":

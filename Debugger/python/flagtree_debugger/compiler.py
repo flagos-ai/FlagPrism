@@ -285,17 +285,16 @@ def _finish_metadata_only_tensor_pointer_debug(fd, mod,
     return True
 
 
-def run_ttir_debug_passes_if_needed(mod, metadata: dict) -> None:
+def run_ttir_debug_passes_if_needed(mod, metadata: dict, *, mode=None) -> None:
     """If the module contains debug collect markers, run debug passes and set metadata."""
+    kind = _instrumentation_kind(mode)
     fd = _get_debug_passes()
     if fd is None:
-        if _instrumentation_kind().startswith("debugger"):
+        if kind.startswith("debugger"):
             raise RuntimeError(_DISABLED_BUILD_MESSAGE)
         return
     has_markers = fd.has_debug_collect_markers(mod)
-    auto_collect = _instrumentation_kind() in {
-        "debugger_auto", "debugger_auto_numeric"
-    }
+    auto_collect = kind in {"debugger_auto", "debugger_auto_numeric"}
 
     if auto_collect:
         if _target_backend(metadata) in {"gcu", "enflame"}:
@@ -591,7 +590,7 @@ def run_ttir_debug_passes_if_needed(mod, metadata: dict) -> None:
     fd.set_debug_hidden_arg_abi_enabled(
         mod, bool(metadata["debug_launch_hidden_arg"]))
     fd.set_debug_addr_level(mod, int(metadata["debug_addr_level"]))
-    timeline_supported = (_instrumentation_kind() == "debugger_auto"
+    timeline_supported = (kind == "debugger_auto"
                           and _kernel_internal_timeline_supported())
     timeline_requested = auto_collect or bool(
         debug_config.get("debug_timeline_enabled", False))
@@ -797,9 +796,12 @@ def run_ttadapter_debug_passes_if_needed(mod, metadata: dict) -> None:
 
 def run_compiler_event(event) -> None:
     metadata = event.metadata
-    set_instrumentation_mode(str(metadata.get("instrumentation_mode", "")))
     if event.phase == "post_override" and event.ir_kind == "ttir":
-        run_ttir_debug_passes_if_needed(event.module, metadata)
+        # Use this kernel's debug mode for this compilation only.
+        run_ttir_debug_passes_if_needed(event.module,
+                                        metadata,
+                                        mode=metadata.get(
+                                            "instrumentation_mode", ""))
         update_compile_metadata(metadata)
     elif (event.phase == "pre_backend_serialize"
           and event.ir_kind == "ttadapter"):

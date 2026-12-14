@@ -1,8 +1,7 @@
-"""NVIDIA timeline integration for the real instrumentation hook.
+"""Collect device timestamps and the compiler information that links them to kernel operations.
 
-Raw timestamps and compiler logical facts are retained now. Clock/epoch and
-machine-boundary certification are separate gates; no ns or hardware busy is
-invented by this collector.
+Timestamps stay in device ticks. Measuring hardware utilization or reporting
+nanoseconds requires additional information about the device and its clock.
 """
 import base64
 import copy
@@ -16,6 +15,8 @@ import sys
 from pathlib import Path
 import tempfile
 import time
+
+from .hook import RecordingAllocator
 
 
 def _persist(path, payload, *, replace=False):
@@ -44,7 +45,7 @@ def _persist(path, payload, *, replace=False):
             os.unlink(temporary)
 
 
-class TimelineAllocator:
+class TimelineAllocator(RecordingAllocator):
 
     def __init__(self, hook):
         self.hook = hook
@@ -64,23 +65,27 @@ class TimelineAllocator:
         hook = self.hook
         if hook._timeline_current.get() is not None:
             raise RuntimeError(
-                'Previous timeline launch still owns the current submission')
+                'The previous timeline launch still has a pending recording buffer'
+            )
         if type(stream) is not int:
             raise RuntimeError(
-                'Timeline requires preallocation stream admission ABI v2')
+                'The launcher must pass the device stream handle before FlagPrism allocates a timeline buffer'
+            )
         prepare_admission = getattr(hook, '_before_timeline_admission', None)
         if prepare_admission is not None:
             prepare_admission(function)
         metadata = hook.observation_metadata.get(function)
         if metadata is None:
             raise RuntimeError(
-                'Actual loaded timeline function metadata is missing')
+                'FlagPrism has no profiling metadata for the kernel being launched'
+            )
         compiler = metadata.get('compiler_metadata') or {}
         if (scratch_size != compiler.get('profile_scratch_size')
                 or num_ctas != compiler.get('num_ctas')
                 or alignment != hook.profile_buffer_alignment):
             raise RuntimeError(
-                'Timeline launch contradicts actual compiled scratch ABI')
+                'The requested buffer size, alignment, or CTA count does not match the timeline configuration for this kernel'
+            )
         plan = metadata['automatic_plan']
         layout = hook.timeline_pool.transport.plan_storage(
             plan,
@@ -119,7 +124,8 @@ class TimelineAllocator:
                 or alignment != snapshot['layout']['alignment']
                 or stream != snapshot['stream']):
             raise RuntimeError(
-                'Timeline allocation has no matching launch admission')
+                'The buffer size, alignment, or stream differs from the values checked for this launch'
+            )
         return hook.timeline_pool.allocate(identity)
 
 
@@ -163,12 +169,13 @@ class TimelineInstrumentationMixin:
                 or getattr(binding, 'TIMELINE_BOUNDARY_VERSION', None) != 3
                 or getattr(binding, 'TIMELINE_MARKER_VERSION', None) != 1):
             raise RuntimeError(
-                'Timeline requires its matching native compiler ABI')
+                'The compiler plugin uses a different timeline format. Rebuild it with this FlagPrism version.'
+            )
         driver = importlib.import_module('triton.backends.nvidia.driver')
         if getattr(driver.CudaLauncher, 'profile_admission_version',
                    None) != 2:
             raise RuntimeError(
-                'NVIDIA Detail requires FlagTree launcher preallocation admission ABI v2'
+                'NVIDIA Detail requires a FlagTree launcher that checks the grid and stream before allocating a profiling buffer (version 2)'
             )
         paths = [
             libtriton.__file__, driver.__file__, __file__,
@@ -361,7 +368,8 @@ class TimelineInstrumentationMixin:
         owner, metadata = capture['owner'], capture['metadata']
         raw = (directory / capture['raw_file']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != capture['raw_sha256']:
-            raise RuntimeError('Retained timeline raw changed before decoding')
+            raise RuntimeError(
+                'The saved timeline data no longer matches its checksum')
         guard = capture.get('readback_guard')
         if guard is not None:
             payload = (directory / guard['file']).read_bytes()
@@ -463,8 +471,7 @@ class TimelineInstrumentationMixin:
                      error_type=type(error).__name__,
                      error=str(error)))
 
-        # No decoder/formatter can stop this pass. Failed reads remain owned;
-        # safely saved captures no longer consume device-owner admission budget.
+        # Save the device buffers before decoding so a decoder error cannot block the remaining reads.
         waiting = list(self.timeline_pool.invocation_ids)
         while waiting and time.monotonic() < deadline:
             progressed = False
@@ -496,7 +503,7 @@ class TimelineInstrumentationMixin:
             failed(
                 identity, 'retain_original',
                 TimeoutError(
-                    'Timeline finalization budget exhausted; owner and acquired bytes retained'
+                    'Timed out waiting for timeline data. Pending buffers are available for a retry.'
                 ))
         before_decode = getattr(self, '_before_timeline_decode', None)
         if before_decode is not None:

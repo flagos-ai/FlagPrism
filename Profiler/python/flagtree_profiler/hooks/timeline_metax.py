@@ -1,5 +1,5 @@
-"""MetaX instruments optimized LLVM and uses host scratch admission."""
-from types import SimpleNamespace
+"""Insert MetaX timeline probes into optimized LLVM IR."""
+from .instrumentation import Instrumentation
 
 from .timeline_llvm import LLVMTimelineHook, _replace
 from ..timeline_metax import MetaxTimelineTransport
@@ -20,11 +20,10 @@ class MetaxTimelineHook(LLVMTimelineHook):
 
         if getattr(MACABackend, 'optimized_llvm_transform_version', None) != 1:
             raise RuntimeError(
-                'MetaX Detail requires FlagTree optimized LLVM transform ABI v1'
+                'MetaX Detail requires a FlagTree build that lets FlagPrism modify optimized LLVM IR (version 1)'
             )
-        _replace(
-            stack, MACABackend, 'instrumentation',
-            SimpleNamespace(transform_optimized_llvm=self._late_transform))
+        _replace(stack, MACABackend, 'instrumentation',
+                 Instrumentation({"optimized_llvm": self._late_transform}))
 
     def _canonicalize(self, raw, *, owner, metadata):
         from ..timeline_events_metax import canonicalize_metax_capture
