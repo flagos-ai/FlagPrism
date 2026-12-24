@@ -154,8 +154,8 @@ public:
       const bool kernel = !event.vendorMetrics.count("amd.activity_kind");
       VendorMetricAssociation association;
       association.state = VendorMetricState::Collected;
-      association.source = kernel ? "amd_activity" : "amd_runtime_activity";
       if (kernel) {
+        association.source = "amd_activity";
         event.scopeId = launch.scope.scopeId;
         association.metrics = launch.metrics;
         association.note = launch.error;
@@ -164,14 +164,24 @@ public:
       } else {
         const auto kind =
             std::get<std::string>(event.vendorMetrics.at("amd.activity_kind"));
-        if (kind == "host_api")
+        if (kind == "host_api") {
+          association.source = "amd_runtime_activity";
           event.deviceId = launch.device;
-        else if (!launch.memoryKind.empty()) {
+        } else if (kind == "memory_copy") {
+          // Pushed directly from the ROCPROFILER_BUFFER_TRACING_MEMORY_COPY
+          // device record in bufferCallback(): bytes/copy_kind are already
+          // authoritative, so leave them as-is instead of falling back to
+          // the host-side hipMemcpyAsync/hipMemset argument estimate below.
+          association.source = "amd_memory_activity";
+        } else if (!launch.memoryKind.empty()) {
+          association.source = "amd_runtime_activity";
           event.vendorMetrics["amd.activity_kind"] = launch.memoryKind;
           event.vendorMetrics["amd.bytes"] = launch.bytes;
           event.vendorMetrics["amd.copy_kind"] = launch.copyKind;
           event.vendorMetrics["amd.byte_count_source"] =
               std::string("hip_api_parameters");
+        } else {
+          association.source = "amd_runtime_activity";
         }
       }
       association.metrics.insert(event.vendorMetrics.begin(),
@@ -502,23 +512,69 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
     std::lock_guard<std::mutex> lock(self.eventMutex);
     for (size_t i = 0; i < numHeaders; ++i) {
       auto *header = headers[i];
-      if (header->category != ROCPROFILER_BUFFER_CATEGORY_TRACING ||
-          header->kind != ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH)
+      if (header->category != ROCPROFILER_BUFFER_CATEGORY_TRACING)
         continue;
-      auto *rec = static_cast<rocprofiler_buffer_tracing_kernel_dispatch_record_t *>(
-          header->payload);
-      if (rec->end_timestamp <= rec->start_timestamp) {
-        self.callbackError = "AMD kernel has invalid device timestamps";
-        continue;
+      if (header->kind == ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH) {
+        auto *rec =
+            static_cast<rocprofiler_buffer_tracing_kernel_dispatch_record_t *>(
+                header->payload);
+        if (rec->end_timestamp <= rec->start_timestamp) {
+          self.callbackError = "AMD kernel has invalid device timestamps";
+          continue;
+        }
+        RuntimeTraceEventKey event;
+        event.correlationId = rec->correlation_id.internal;
+        event.startTimeNs = rec->start_timestamp;
+        event.endTimeNs = rec->end_timestamp;
+        event.deviceId =
+            AgentDeviceMap::instance().toHipOrdinal(rec->dispatch_info.agent_id);
+        event.streamId = rec->dispatch_info.queue_id.handle;
+        self.events.push_back(std::move(event));
+      } else if (header->kind == ROCPROFILER_BUFFER_TRACING_MEMORY_COPY) {
+        auto *rec =
+            static_cast<rocprofiler_buffer_tracing_memory_copy_record_t *>(
+                header->payload);
+        if (rec->end_timestamp <= rec->start_timestamp) {
+          self.callbackError = "AMD memory copy has invalid device timestamps";
+          continue;
+        }
+        RuntimeTraceEventKey event;
+        event.correlationId = rec->correlation_id.internal;
+        event.startTimeNs = rec->start_timestamp;
+        event.endTimeNs = rec->end_timestamp;
+        // Prefer the destination agent (matches hipMemcpyKind convention of
+        // naming the copy by where data ends up); fall back to the source
+        // agent for device-to-host copies the destination (host) can't map.
+        int deviceId =
+            AgentDeviceMap::instance().toHipOrdinal(rec->dst_agent_id);
+        if (deviceId < 0)
+          deviceId = AgentDeviceMap::instance().toHipOrdinal(rec->src_agent_id);
+        event.deviceId = deviceId;
+        // Marks this as a device-side memory activity record (distinct from
+        // both "host_api" and the implicit kernel-dispatch default below) so
+        // collect() keeps its authoritative bytes/direction instead of
+        // overwriting them with the host-side hipMemcpyAsync/hipMemset
+        // argument estimate captured in Launch.
+        event.vendorMetrics["amd.activity_kind"] = std::string("memory_copy");
+        event.vendorMetrics["amd.bytes"] = uint64_t(rec->bytes);
+        event.vendorMetrics["amd.copy_kind"] = [&] {
+          switch (rec->operation) {
+          case ROCPROFILER_MEMORY_COPY_HOST_TO_DEVICE:
+            return std::string("host_to_device");
+          case ROCPROFILER_MEMORY_COPY_DEVICE_TO_HOST:
+            return std::string("device_to_host");
+          case ROCPROFILER_MEMORY_COPY_DEVICE_TO_DEVICE:
+            return std::string("device_to_device");
+          case ROCPROFILER_MEMORY_COPY_HOST_TO_HOST:
+            return std::string("host_to_host");
+          default:
+            return std::string("unknown");
+          }
+        }();
+        event.vendorMetrics["amd.byte_count_source"] =
+            std::string("rocprofiler_sdk_device_record");
+        self.events.push_back(std::move(event));
       }
-      RuntimeTraceEventKey event;
-      event.correlationId = rec->correlation_id.internal;
-      event.startTimeNs = rec->start_timestamp;
-      event.endTimeNs = rec->end_timestamp;
-      event.deviceId =
-          AgentDeviceMap::instance().toHipOrdinal(rec->dispatch_info.agent_id);
-      event.streamId = rec->dispatch_info.queue_id.handle;
-      self.events.push_back(std::move(event));
     }
   } catch (const std::exception &e) {
     std::lock_guard<std::mutex> lock(self.eventMutex);
@@ -628,6 +684,10 @@ int amdToolInit(rocprofiler_client_finalize_t, void *) {
       rocprofiler_configure_buffer_tracing_service(
           ctx, ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH, nullptr, 0, buf),
       "configure buffer tracing service");
+  checkRocprofiler(
+      rocprofiler_configure_buffer_tracing_service(
+          ctx, ROCPROFILER_BUFFER_TRACING_MEMORY_COPY, nullptr, 0, buf),
+      "configure memory copy buffer tracing service");
   checkRocprofiler(
       rocprofiler_configure_callback_tracing_service(
           ctx, ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API, nullptr, 0,
