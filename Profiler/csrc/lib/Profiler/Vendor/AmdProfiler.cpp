@@ -6,12 +6,16 @@
 #include "Profiler/Profiler.h"
 #include "hip/amd_detail/hip_runtime_prof.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <hip/hip_runtime_api.h>
 #include <mutex>
 #include <roctracer/roctracer_hip.h>
 #include <set>
 #include <stdexcept>
 #include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -292,6 +296,17 @@ private:
       std::lock_guard<std::mutex> lock(self.eventMutex);
       auto *record = reinterpret_cast<const roctracer_record_t *>(begin);
       while (reinterpret_cast<const char *>(record) < end) {
+        if (getenv("FLAGPRISM_AMD_DEBUG_ACTIVITY"))
+          fprintf(stderr,
+                  "[amd-debug] domain=%d op=%d kind=%d corr=%lu dev=%d "
+                  "begin=%lu end=%lu\n",
+                  int(record->domain), int(record->op), int(record->kind),
+                  (unsigned long)record->correlation_id,
+                  record->domain == ACTIVITY_DOMAIN_HIP_API
+                      ? -1
+                      : int(record->device_id),
+                  (unsigned long)record->begin_ns,
+                  (unsigned long)record->end_ns);
         const bool kernel = isKernelActivity(record);
         if (kernel || self.runtimeEvents) {
           if (record->end_ns <= record->begin_ns) {
@@ -455,7 +470,24 @@ private:
       checkHip(hipSetDevice(device), "select flush device");
       checkHip(hipDeviceSynchronize(), "synchronize flush device");
     }
-    roctracer::flushActivity<true>();
+    // A flush that lands while RocTracer's buffer-writer thread is still
+    // mid-write for a just-completed dispatch silently drops that record
+    // instead of waiting for it (the legacy RoctracerProfiler's
+    // Correlation::flush retries for the same reason). Retry until a pass
+    // adds no new events, bounded so a genuinely idle session still returns
+    // promptly.
+    for (int attempt = 0, lastCount = -1; attempt < 50; ++attempt) {
+      roctracer::flushActivity<true>();
+      int count;
+      {
+        std::lock_guard<std::mutex> lock(eventMutex);
+        count = int(events.size());
+      }
+      if (count == lastCount)
+        break;
+      lastCount = count;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     if (queryOccupancy || queryResources)
       resolveResources();
     std::lock_guard<std::mutex> lock(eventMutex);
