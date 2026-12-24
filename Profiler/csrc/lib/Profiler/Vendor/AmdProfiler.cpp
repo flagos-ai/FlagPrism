@@ -233,6 +233,14 @@ private:
       CollectorGuard guard;
       const auto &data = *static_cast<const hip_api_data_t *>(raw);
       if (data.phase == ACTIVITY_API_PHASE_EXIT) {
+        // Experiment: real ROCm's kernel-dispatch activity record reports
+        // correlation_id=0 unless the launching API's correlation id is
+        // explicitly pushed as the external correlation id around it; DTK
+        // does not need this (HcuProfiler.cpp does not push/pop), but this
+        // is the one documented RocTracer mechanism for threading a
+        // correlation id onto an otherwise-async dispatch record.
+        activity_correlation_id_t poppedId = 0;
+        roctracer::activityPopExternalCorrelationId<true>(&poppedId);
         if (!self.runtimeEvents)
           return;
         roctracer_timestamp_t end = 0;
@@ -303,6 +311,7 @@ private:
                           {"amd.block_z", uint64_t(p.blockDimZ)},
                           {"amd.dynamic_shared_memory_bytes", launch.shared}};
       }
+      roctracer::activityPushExternalCorrelationId<true>(data.correlation_id);
       std::lock_guard<std::mutex> lock(self.eventMutex);
       if (cid == HIP_API_ID_hipModuleUnload)
         ++self.moduleEpoch;
