@@ -89,6 +89,8 @@ include("${FLAGPRISM_SOURCE_DIR}/Debugger/lib/Runtime/HIP.cmake")
 function(flagprism_apply_backend_compile_definitions target)
   if(FLAGPRISM_BACKEND STREQUAL "hcu")
     target_compile_definitions(${target} PRIVATE FLAGPRISM_BACKEND_HCU=1)
+  elseif(FLAGPRISM_BACKEND STREQUAL "amd")
+    target_compile_definitions(${target} PRIVATE FLAGPRISM_BACKEND_AMD=1)
   endif()
   # FlagPrism：availability is independent of vendor-only build selection.
   if(FLAGPRISM_HAS_METAX)

@@ -11,9 +11,13 @@ if(FLAGPRISM_BACKEND STREQUAL "hcu")
     lib/Profiler/Vendor/Mode.cpp)
   target_link_libraries(FlagTreeProfilerHcu PUBLIC "${FLAGPRISM_HCU_RUNTIME}")
 elseif(FLAGPRISM_BACKEND STREQUAL "amd")
+  find_library(FLAGPRISM_AMD_RUNTIME amdhip64
+    HINTS "$ENV{HIP_PATH}/lib" "$ENV{ROCM_PATH}/lib" /opt/rocm/lib REQUIRED)
   add_profiler_library(FlagTreeProfilerVendorRegistry
+    lib/Profiler/Vendor/AmdProfiler.cpp
     lib/Profiler/Vendor/Adapter.cpp
     lib/Profiler/Vendor/Mode.cpp)
+  target_link_libraries(FlagTreeProfilerVendorRegistry PUBLIC "${FLAGPRISM_AMD_RUNTIME}")
 elseif(FLAGPRISM_BACKEND STREQUAL "metax")
   find_path(FLAGPRISM_MACA_INCLUDE_DIR mcpti/mcpti.h HINTS "$ENV{MACA_PATH}/include" /opt/maca/include REQUIRED)
   find_library(FLAGPRISM_MCPTI_LIBRARY mcpti HINTS "$ENV{MACA_PATH}/lib" /opt/maca/lib REQUIRED)
