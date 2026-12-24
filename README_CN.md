@@ -48,7 +48,7 @@ flagtree-profiler timeline-view profile-run --views both -o timeline-views
 | [沐曦](docs/metax.md) | MCPTI | 1 / 2 | L1 / L2 |
 | [天数智芯](Profiler/docs/tianshu.md) | Triton IR / CoreX | 1 / 2 | L1 / L2 |
 | [燧原 GCU300](docs/enflame.md) | TOPSPTI | 1 / 2 | L1 / L2 |
-| AMD MI300X | ROCtracer | 1 / 2 | 仅编译预检 |
+| AMD（W7900 / R9700 / MI308X） | rocprofiler-sdk | 1 / 2 | L1 / L2 |
 
 ## 从源码构建
 
