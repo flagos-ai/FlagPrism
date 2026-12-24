@@ -9,7 +9,6 @@
 #include "roctracer/roctracer_ext.h"
 #include "roctracer/roctracer_hip.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
@@ -329,15 +328,6 @@ void RoctracerProfiler::RoctracerProfilerPimpl::activityCallback(
   uint64_t maxCorrelationId = 0;
 
   while (record != endRecord) {
-    if (getenv("FLAGPRISM_AMD_DEBUG_ACTIVITY"))
-      fprintf(stderr,
-              "[roctracer-legacy-debug] domain=%d op=%d kind=%d corr=%lu "
-              "dev=%d begin=%lu end=%lu\n",
-              int(record->domain), int(record->op), int(record->kind),
-              (unsigned long)record->correlation_id,
-              record->domain == ACTIVITY_DOMAIN_HIP_API ? -1
-                                                        : int(record->device_id),
-              (unsigned long)record->begin_ns, (unsigned long)record->end_ns);
     // Log latest completed correlation id.  Used to ensure we have flushed all
     // data on stop
     maxCorrelationId =
