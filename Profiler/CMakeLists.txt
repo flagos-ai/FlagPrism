@@ -296,6 +296,8 @@ endif()
 target_link_libraries(flagtree_profiler_native PRIVATE Python3::Module)
 if(FLAGPRISM_BACKEND STREQUAL "hcu")
   target_link_libraries(flagtree_profiler_native PRIVATE ${FLAGPRISM_HCU_RUNTIME})
+elseif(FLAGPRISM_BACKEND STREQUAL "amd")
+  target_link_libraries(flagtree_profiler_native PRIVATE ${FLAGPRISM_AMD_RUNTIME})
 endif()
 # FlagPrism：object-library usage requirements do not propagate via TARGET_OBJECTS.
 if(FLAGPRISM_BACKEND STREQUAL "metax" OR FLAGPRISM_HAS_METAX)
