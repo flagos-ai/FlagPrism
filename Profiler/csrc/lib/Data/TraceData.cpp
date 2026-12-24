@@ -543,8 +543,16 @@ void dumpKernelMetricTrace(
       const bool isMthreadsRuntime = vendorSource == "runtime_base_fallback" ||
                                      vendorSource == "mthreads_runtime" ||
                                      vendorSource.rfind("mupti_", 0) == 0;
-      const auto runtimeCategory =
-          isMthreadsRuntime ? "mthreads_runtime:" : "cann_runtime:";
+      // FlagPrism: backends added after CANN/MTHREADS use their own
+      // "<vendor>_activity"/"<vendor>_runtime_activity" source tags (see
+      // AmdProfiler.cpp/HcuProfiler.cpp); without this, every one of them
+      // fell through to the "cann_runtime:" default below.
+      const bool isHcuRuntime = vendorSource.rfind("hcu_", 0) == 0;
+      const bool isAmdRuntime = vendorSource.rfind("amd_", 0) == 0;
+      const auto runtimeCategory = isMthreadsRuntime ? "mthreads_runtime:"
+                                  : isHcuRuntime      ? "hcu_runtime:"
+                                  : isAmdRuntime       ? "amd_runtime:"
+                                                       : "cann_runtime:";
       // FlagPrism：label MACA device events with their real collector.
       element["cat"] =
           vendorSource.rfind("mcpti_", 0) == 0

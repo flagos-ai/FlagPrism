@@ -304,10 +304,20 @@ makeVendorMetrics(const VendorMetricAssociation &association,
     // activity sources, belongs to the NVIDIA namespace.
     const bool isNvidiaMetric = association.source.rfind("cupti_", 0) == 0 ||
                                 association.source.rfind("nvidia_", 0) == 0;
+    // FlagPrism: backends added after CANN/NVIDIA/MTHREADS already prefix
+    // their own metric names (hcu., amd., metax., tianshu.); the "cann."
+    // fallback below is only correct for CANN's own bare names (e.g.
+    // "task_duration_us", "activity.kind") and must not also swallow
+    // theirs, or a key like "amd.grid_x" ends up double-prefixed as
+    // "cann.amd.grid_x".
+    const bool isAlreadyNamespacedMetric =
+        isMthreadsMetric || name.rfind("hcu.", 0) == 0 ||
+        name.rfind("amd.", 0) == 0 || name.rfind("metax.", 0) == 0 ||
+        name.rfind("tianshu.", 0) == 0;
     // FlagPrism: keep vendor namespaces distinct when adapters share the
     // common artifact overlay path.
     const auto prefix =
-        isMthreadsMetric ? "" : (isNvidiaMetric ? "nvidia." : "cann.");
+        isAlreadyNamespacedMetric ? "" : (isNvidiaMetric ? "nvidia." : "cann.");
     vendorMetrics[prefix + name] = value;
   }
   return vendorMetrics;

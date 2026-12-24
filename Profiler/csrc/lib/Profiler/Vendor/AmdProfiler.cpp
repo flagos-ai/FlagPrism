@@ -184,8 +184,8 @@ public:
                     cap) == result.enabledMetrics.end())
         continue;
       const auto key = std::string(cap) == "resource_usage"
-                           ? "amd.registers_per_thread"
-                           : "amd.theoretical_occupancy_pct";
+                           ? "amd.registers_per_thread(pty)"
+                           : "amd.theoretical_occupancy_pct(pty)";
       size_t missing = 0, available = 0;
       for (const auto &a : result.associations)
         if (a.source == "amd_activity") {
@@ -263,7 +263,7 @@ private:
         continue;
       auto &launch = it->second;
       if (!launch.error.empty() ||
-          launch.metrics.count("amd.registers_per_thread"))
+          launch.metrics.count("amd.registers_per_thread(pty)"))
         continue;
       if (!launch.function || !launch.threads) {
         launch.error = "Function/geometry unavailable (not a "
@@ -274,11 +274,11 @@ private:
       if (queryResources && status == hipSuccess) {
         for (const auto &[attr, name] :
              std::vector<std::pair<hipFunction_attribute, const char *>>{
-                 {HIP_FUNC_ATTRIBUTE_NUM_REGS, "amd.registers_per_thread"},
+                 {HIP_FUNC_ATTRIBUTE_NUM_REGS, "amd.registers_per_thread(pty)"},
                  {HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
-                  "amd.static_shared_memory_bytes"},
+                  "amd.static_shared_memory_bytes(pty)"},
                  {HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
-                  "amd.local_memory_bytes_per_thread"}}) {
+                  "amd.local_memory_bytes_per_thread(pty)"}}) {
           int value = 0;
           status = hipFuncGetAttribute(&value, attr, launch.function);
           if (status != hipSuccess)
@@ -296,12 +296,12 @@ private:
               &blocks, launch.function, launch.threads, launch.shared);
         if (status == hipSuccess && blocks > 0 && maxThreads > 0 &&
             uint64_t(blocks) * launch.threads <= uint64_t(maxThreads)) {
-          launch.metrics["amd.active_blocks_per_cu"] = uint64_t(blocks);
-          launch.metrics["amd.threads_per_block"] = launch.threads;
-          launch.metrics["amd.max_threads_per_cu"] = uint64_t(maxThreads);
-          launch.metrics["amd.theoretical_occupancy_pct"] =
+          launch.metrics["amd.active_blocks_per_cu(pty)"] = uint64_t(blocks);
+          launch.metrics["amd.threads_per_block(pty)"] = launch.threads;
+          launch.metrics["amd.max_threads_per_cu(pty)"] = uint64_t(maxThreads);
+          launch.metrics["amd.theoretical_occupancy_pct(pty)"] =
               100.0 * blocks * launch.threads / maxThreads;
-          launch.metrics["amd.occupancy_source"] =
+          launch.metrics["amd.occupancy_source(pty)"] =
               std::string("hip_module_occupancy_api");
         } else if (status == hipSuccess)
           launch.error = "Invalid SDK occupancy limits";
@@ -459,25 +459,25 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
       launch.function = p.func;
       launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
       launch.shared = p.sharedMemBytes;
-      launch.metrics = {{"amd.grid_x", uint64_t(p.gridDimX)},
-                        {"amd.grid_y", uint64_t(p.gridDimY)},
-                        {"amd.grid_z", uint64_t(p.gridDimZ)},
-                        {"amd.block_x", uint64_t(p.blockDimX)},
-                        {"amd.block_y", uint64_t(p.blockDimY)},
-                        {"amd.block_z", uint64_t(p.blockDimZ)},
-                        {"amd.dynamic_shared_memory_bytes", launch.shared}};
+      launch.metrics = {{"amd.grid_x(pty)", uint64_t(p.gridDimX)},
+                        {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
+                        {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
+                        {"amd.block_x(pty)", uint64_t(p.blockDimX)},
+                        {"amd.block_y(pty)", uint64_t(p.blockDimY)},
+                        {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
+                        {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
     } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel) {
       const auto &p = data->args.hipModuleLaunchCooperativeKernel;
       launch.function = p.func;
       launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
       launch.shared = p.sharedMemBytes;
-      launch.metrics = {{"amd.grid_x", uint64_t(p.gridDimX)},
-                        {"amd.grid_y", uint64_t(p.gridDimY)},
-                        {"amd.grid_z", uint64_t(p.gridDimZ)},
-                        {"amd.block_x", uint64_t(p.blockDimX)},
-                        {"amd.block_y", uint64_t(p.blockDimY)},
-                        {"amd.block_z", uint64_t(p.blockDimZ)},
-                        {"amd.dynamic_shared_memory_bytes", launch.shared}};
+      launch.metrics = {{"amd.grid_x(pty)", uint64_t(p.gridDimX)},
+                        {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
+                        {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
+                        {"amd.block_x(pty)", uint64_t(p.blockDimX)},
+                        {"amd.block_y(pty)", uint64_t(p.blockDimY)},
+                        {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
+                        {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
     }
     std::lock_guard<std::mutex> lock(self.eventMutex);
     if (device >= 0)
