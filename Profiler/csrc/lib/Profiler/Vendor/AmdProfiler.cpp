@@ -436,14 +436,21 @@ private:
       callbackError.clear();
     }
     try {
+      // Order matters: the legacy RoctracerProfiler enables the HIP_API
+      // callback before opening the activity pool, and genuine ROCm's
+      // kernel-dispatch activity records only carry a correlation id that
+      // matches the launching HIP_API call when started in that order.
+      // Opening the pool first (as DTK's HcuProfiler does, and as this file
+      // was first ported) left every dispatch's correlation_id at 0 on real
+      // AMD hardware, silently discarding kernel timing in collect().
+      roctracer::enableDomainCallback<true>(ACTIVITY_DOMAIN_HIP_API, callback,
+                                            nullptr);
+      callbackEnabled = true;
       roctracer_properties_t properties{};
       properties.buffer_size = 8 * 1024 * 1024;
       properties.buffer_callback_fun = activity;
       roctracer::openPool<true>(&properties);
       poolOpen = true;
-      roctracer::enableDomainCallback<true>(ACTIVITY_DOMAIN_HIP_API, callback,
-                                            nullptr);
-      callbackEnabled = true;
       roctracer::enableDomainActivity<true>(ACTIVITY_DOMAIN_HIP_OPS);
       opsEnabled = true;
       roctracer::start();
