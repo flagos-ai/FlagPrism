@@ -135,8 +135,17 @@ public:
     result.backend = "amd";
     result.importer = "amd_rocprofiler_sdk";
     result.requestedMetrics = plan.requested.vendorMetrics;
-    result.enabledMetrics = plan.enabledVendorMetrics;
     result.degradeReasons = plan.degradeReasons;
+    if (attachFailed) {
+      result.degradeReasons.push_back(
+          "rocprofiler-sdk could not attach: this process already "
+          "initialized HIP/HSA (e.g. via a CUDA tensor op) before "
+          "`import flagtree.profiler` ran, and rocprofiler-sdk's tool "
+          "registration must happen before that. Import flagtree.profiler "
+          "before creating any CUDA/HIP tensor to get kernel-level metrics.");
+      return result;
+    }
+    result.enabledMetrics = plan.enabledVendorMetrics;
     for (auto event : events) {
       auto it = launches.find(event.correlationId);
       if (it == launches.end() || !it->second.sessions.count(meta.sessionName))
@@ -302,11 +311,25 @@ private:
     }
   }
 
+  // rocprofiler-sdk's tool-registration model requires some library
+  // exporting rocprofiler_configure() to already be loaded before this
+  // process's first HIP/HSA activity (confirmed: calling
+  // rocprofiler_force_configure() afterwards returns
+  // ROCPROFILER_STATUS_ERROR_CONFIGURATION_LOCKED, not success). Most
+  // real scripts do `import torch` (which touches HIP on first tensor op)
+  // before `from flagtree import profiler`, so `ready` is commonly false
+  // the first time doStart() runs. Degrade explicitly rather than crash
+  // the whole profiling session: launch_stats/kernel_duration/etc. are
+  // then reported unavailable with a clear reason instead of a thrown
+  // exception, matching this project's "no placeholder success" policy.
+  bool attachFailed = false;
+
   void doStart() override {
-    if (!ready)
-      throw std::runtime_error(
-          "rocprofiler-sdk context not ready: no HIP/HSA activity observed "
-          "yet in this process (rocprofiler_configure has not run)");
+    if (!ready) {
+      attachFailed = true;
+      return;
+    }
+    attachFailed = false;
     CollectorGuard guard;
     {
       std::lock_guard<std::mutex> lock(eventMutex);
@@ -319,6 +342,8 @@ private:
     checkRocprofiler(rocprofiler_start_context(context), "start context");
   }
   void doFlush() override {
+    if (attachFailed)
+      return;
     CollectorGuard guard;
     int original = 0;
     checkHip(hipGetDevice(&original), "get current device");
@@ -347,9 +372,14 @@ private:
       throw std::runtime_error(callbackError);
   }
   void doStop() override {
+    if (attachFailed)
+      return;
     CollectorGuard guard;
     checkRocprofiler(rocprofiler_stop_context(context), "stop context");
   }
+
+public:
+  bool rocprofilerAttachFailed() const { return attachFailed; }
 };
 
 void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
