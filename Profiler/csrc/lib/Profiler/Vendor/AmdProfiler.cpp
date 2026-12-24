@@ -6,6 +6,9 @@
 #include <rocprofiler-sdk/buffer_tracing.h>
 #include <rocprofiler-sdk/callback_tracing.h>
 #include <rocprofiler-sdk/context.h>
+#include <rocprofiler-sdk/counter_config.h>
+#include <rocprofiler-sdk/counters.h>
+#include <rocprofiler-sdk/dispatch_counting_service.h>
 #include <rocprofiler-sdk/fwd.h>
 #include <rocprofiler-sdk/hip.h>
 #include <rocprofiler-sdk/registration.h>
@@ -14,10 +17,12 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -117,6 +122,18 @@ public:
     queryResources = resources;
   }
 
+  // Resets per-agent counter config caching: a session may request a
+  // different set of counters than the previous one, and configs are built
+  // lazily (see getOrCreateCounterConfig()) the first time each agent is
+  // seen under the new request.
+  void configureHardwareCounters(std::vector<std::string> counterNames) {
+    std::lock_guard<std::mutex> lock(counterConfigMutex);
+    requestedCounterNames = std::move(counterNames);
+    hardwareCountersEnabled = !requestedCounterNames.empty();
+    agentCounterConfigs.clear();
+    unresolvedCounterNames.clear();
+  }
+
   // Called once, from rocprofiler_configure()'s tool-init callback, the
   // first time this process touches HIP/HSA (observed to fire even when
   // rocprofiler-sdk is only explicitly linked in, not preloaded as a
@@ -214,6 +231,39 @@ public:
                                                 cap),
                                     result.enabledMetrics.end());
     }
+    if (std::find(result.enabledMetrics.begin(), result.enabledMetrics.end(),
+                  "hardware_counters") != result.enabledMetrics.end()) {
+      bool anyCounterValue = false;
+      for (const auto &a : result.associations)
+        if (a.source == "amd_activity")
+          for (const auto &[name, value] : a.metrics)
+            if (name.rfind("amd.hwcounter.", 0) == 0) {
+              anyCounterValue = true;
+              break;
+            }
+      std::vector<std::string> unresolved;
+      {
+        std::lock_guard<std::mutex> lock(counterConfigMutex);
+        unresolved = unresolvedCounterNames;
+      }
+      if (!unresolved.empty()) {
+        std::ostringstream names;
+        for (size_t i = 0; i < unresolved.size(); ++i)
+          names << (i ? ", " : "") << unresolved[i];
+        result.degradeReasons.push_back(
+            "AMD hardware counters not available on this agent: " +
+            names.str());
+      }
+      if (!anyCounterValue) {
+        result.degradeReasons.push_back(
+            "hardware_counters requested but no counter values were "
+            "collected; check amd_hardware_counters counter names");
+        result.enabledMetrics.erase(
+            std::remove(result.enabledMetrics.begin(),
+                       result.enabledMetrics.end(), "hardware_counters"),
+            result.enabledMetrics.end());
+      }
+    }
     for (const auto &metric : plan.requested.vendorMetrics)
       if (metric.required &&
           std::find(result.enabledMetrics.begin(), result.enabledMetrics.end(),
@@ -228,12 +278,73 @@ public:
   static void bufferCallback(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
                              rocprofiler_record_header_t **headers,
                              size_t numHeaders, void *, uint64_t) noexcept;
+  static void
+  dispatchCountingCallback(rocprofiler_dispatch_counting_service_data_t data,
+                           rocprofiler_counter_config_id_t *config,
+                           rocprofiler_user_data_t *, void *) noexcept;
+  static void dispatchCountingRecordCallback(
+      rocprofiler_dispatch_counting_service_data_t data,
+      rocprofiler_counter_record_t *records, size_t numRecords,
+      rocprofiler_user_data_t, void *) noexcept;
 
   rocprofiler_context_id_t context{0};
   rocprofiler_buffer_id_t buffer{0};
   bool ready = false;
 
 private:
+  // Resolves (once per agent, cached) which of requestedCounterNames this
+  // agent actually supports, builds a rocprofiler_counter_config_id_t for
+  // them, and records the id->name mapping used by
+  // dispatchCountingRecordCallback(). Returns a zero-handle config (collects
+  // nothing) if none of the requested names matched.
+  rocprofiler_counter_config_id_t
+  getOrCreateCounterConfig(rocprofiler_agent_id_t agentId) {
+    std::lock_guard<std::mutex> lock(counterConfigMutex);
+    auto cached = agentCounterConfigs.find(agentId.handle);
+    if (cached != agentCounterConfigs.end())
+      return cached->second;
+    std::vector<rocprofiler_counter_id_t> available;
+    rocprofiler_iterate_agent_supported_counters(
+        agentId,
+        [](rocprofiler_agent_id_t, rocprofiler_counter_id_t *counters,
+           size_t numCounters, void *data) {
+          auto *out = static_cast<std::vector<rocprofiler_counter_id_t> *>(data);
+          out->insert(out->end(), counters, counters + numCounters);
+          return ROCPROFILER_STATUS_SUCCESS;
+        },
+        &available);
+    std::vector<rocprofiler_counter_id_t> resolved;
+    std::set<std::string> matched;
+    for (auto counterId : available) {
+      rocprofiler_counter_info_v0_t info{};
+      if (rocprofiler_query_counter_info(
+              counterId, ROCPROFILER_COUNTER_INFO_VERSION_0, &info) !=
+          ROCPROFILER_STATUS_SUCCESS)
+        continue;
+      if (!info.name)
+        continue;
+      const std::string name = info.name;
+      if (std::find(requestedCounterNames.begin(), requestedCounterNames.end(),
+                    name) == requestedCounterNames.end())
+        continue;
+      resolved.push_back(counterId);
+      counterIdToName[counterId.handle] = name;
+      matched.insert(name);
+    }
+    rocprofiler_counter_config_id_t configId{0};
+    if (!resolved.empty())
+      checkRocprofiler(rocprofiler_create_counter_config(
+                           agentId, resolved.data(), resolved.size(), &configId),
+                       "create counter config");
+    for (const auto &name : requestedCounterNames)
+      if (!matched.count(name) &&
+          std::find(unresolvedCounterNames.begin(), unresolvedCounterNames.end(),
+                    name) == unresolvedCounterNames.end())
+        unresolvedCounterNames.push_back(name);
+    agentCounterConfigs[agentId.handle] = configId;
+    return configId;
+  }
+
   struct Launch {
     RuntimeTraceEventKey scope;
     std::set<std::string> sessions;
@@ -251,6 +362,19 @@ private:
   std::set<int> devices;
   bool runtimeEvents = false, queryOccupancy = false, queryResources = false;
   std::string callbackError;
+
+  // Hardware counters (rocprofiler-sdk dispatch_counting_service). Guarded
+  // separately from eventMutex because counter config resolution
+  // (rocprofiler_iterate_agent_supported_counters/create_counter_config) can
+  // run from the dispatch callback, which must stay cheap and must not
+  // nest under eventMutex while hipApiCallback/bufferCallback hold it.
+  std::mutex counterConfigMutex;
+  std::vector<std::string> requestedCounterNames;
+  std::vector<std::string> unresolvedCounterNames;
+  std::unordered_map<uint64_t, rocprofiler_counter_config_id_t>
+      agentCounterConfigs;
+  std::unordered_map<uint64_t, std::string> counterIdToName;
+  std::atomic<bool> hardwareCountersEnabled{false};
 
   void startOp(const Scope &scope) override {
     RuntimeTraceEventKey event;
@@ -582,6 +706,64 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
   }
 }
 
+// Invoked by rocprofiler-sdk just before a kernel dispatch is enqueued; must
+// stay cheap. Leaving *config untouched (its default-initialized zero
+// handle) collects no counters for this dispatch, which is how
+// hardwareCountersEnabled==false (the common case) short-circuits here
+// without any extra registration/deregistration dance.
+void AmdProfiler::dispatchCountingCallback(
+    rocprofiler_dispatch_counting_service_data_t data,
+    rocprofiler_counter_config_id_t *config, rocprofiler_user_data_t *,
+    void *) noexcept {
+  auto &self = instance();
+  if (!self.hardwareCountersEnabled)
+    return;
+  try {
+    auto configId = self.getOrCreateCounterConfig(data.dispatch_info.agent_id);
+    if (configId.handle != 0)
+      *config = configId;
+  } catch (const std::exception &e) {
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    self.callbackError = e.what();
+  }
+}
+
+// Invoked after the dispatch completes with the counter values requested by
+// dispatchCountingCallback() for the same dispatch. correlation_id.internal
+// is the same numbering space bufferCallback()/hipApiCallback() use, so the
+// values are folded directly into the matching Launch's metrics map: they
+// ride along with the kernel's other launch metrics (grid/block/...) into
+// the single "amd_activity" association collect() already builds for this
+// correlation id, rather than needing a separate association/source.
+void AmdProfiler::dispatchCountingRecordCallback(
+    rocprofiler_dispatch_counting_service_data_t data,
+    rocprofiler_counter_record_t *records, size_t numRecords,
+    rocprofiler_user_data_t, void *) noexcept {
+  auto &self = instance();
+  try {
+    CollectorGuard guard;
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    auto it = self.launches.find(data.correlation_id.internal);
+    if (it == self.launches.end())
+      return;
+    std::lock_guard<std::mutex> counterLock(self.counterConfigMutex);
+    for (size_t i = 0; i < numRecords; ++i) {
+      rocprofiler_counter_id_t counterId{0};
+      if (rocprofiler_query_record_counter_id(records[i].id, &counterId) !=
+          ROCPROFILER_STATUS_SUCCESS)
+        continue;
+      auto nameIt = self.counterIdToName.find(counterId.handle);
+      if (nameIt == self.counterIdToName.end())
+        continue;
+      it->second.metrics["amd.hwcounter." + nameIt->second] =
+          records[i].counter_value;
+    }
+  } catch (const std::exception &e) {
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    self.callbackError = e.what();
+  }
+}
+
 class AmdImporter final : public VendorMetricsImporter {
 public:
   std::string getName() const override { return "amd_rocprofiler_sdk"; }
@@ -647,6 +829,22 @@ void AmdAdapter::configureRuntimeProfiler(const std::string &,
           enabled.end(),
       std::find(enabled.begin(), enabled.end(), "resource_usage") !=
           enabled.end());
+  std::vector<std::string> counterNames;
+  if (std::find(enabled.begin(), enabled.end(), "hardware_counters") !=
+      enabled.end()) {
+    it = plan.requested.adapterOptions.find("amd_hardware_counters");
+    if (it == plan.requested.adapterOptions.end() || it->second.empty())
+      throw std::invalid_argument(
+          "hardware_counters requires amd_hardware_counters (a "
+          "comma-separated list of rocprofiler-sdk counter names, e.g. "
+          "SQ_WAVES,GRBM_GUI_ACTIVE)");
+    std::stringstream stream(it->second);
+    std::string name;
+    while (std::getline(stream, name, ','))
+      if (!name.empty())
+        counterNames.push_back(name);
+  }
+  AmdProfiler::instance().configureHardwareCounters(std::move(counterNames));
 }
 
 Profiler *AmdAdapter::getRuntimeProfiler() const {
@@ -693,6 +891,15 @@ int amdToolInit(rocprofiler_client_finalize_t, void *) {
           ctx, ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API, nullptr, 0,
           &proton::AmdProfiler::hipApiCallback, nullptr),
       "configure callback tracing service");
+  // Registered unconditionally (same as the services above); gated at
+  // runtime by AmdProfiler::hardwareCountersEnabled, since which counters
+  // (if any) a session wants is only known once profiler.start() runs,
+  // long after this one-time process-wide tool init.
+  checkRocprofiler(
+      rocprofiler_configure_callback_dispatch_counting_service(
+          ctx, &proton::AmdProfiler::dispatchCountingCallback, nullptr,
+          &proton::AmdProfiler::dispatchCountingRecordCallback, nullptr),
+      "configure dispatch counting service");
   // Leave the context stopped: proton::AmdProfiler::doStart()/doStop()
   // start/stop it in step with profiler.start()/finalize() sessions.
   profiler.registerRocprofiler(ctx, buf);
