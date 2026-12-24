@@ -195,9 +195,38 @@ private:
     if (!scopes.empty())
       scopes.pop_back();
   }
+  // Real ROCm's kernel-dispatch activity record only carries a correlation
+  // id matching the launching API call when the HIP_API callback does
+  // negligible work for the many unrelated APIs (hipGetDevice,
+  // hipPointerGetAttribute, ...) that fire around every launch; engaging the
+  // full per-call Launch/session bookkeeping for all of them (as this
+  // function originally did, ported from HcuProfiler.cpp) was consistently
+  // observed to leave every dispatch's correlation_id at 0 on real AMD
+  // hardware. Restrict the heavy path to the APIs that can actually produce
+  // a correlated device activity record, matching the set the legacy
+  // RoctracerProfiler.cpp's matchKernelCbId() engages with.
+  static bool isTrackedLaunchOrCopy(uint32_t cid) {
+    switch (cid) {
+    case HIP_API_ID_hipModuleLaunchKernel:
+    case HIP_API_ID_hipLaunchKernel:
+    case HIP_API_ID_hipExtLaunchKernel:
+    case HIP_API_ID_hipLaunchCooperativeKernel:
+    case HIP_API_ID_hipModuleLaunchCooperativeKernel:
+    case HIP_API_ID_hipGraphLaunch:
+    case HIP_API_ID_hipMemcpyAsync:
+    case HIP_API_ID_hipMemcpy:
+    case HIP_API_ID_hipMemsetAsync:
+    case HIP_API_ID_hipMemset:
+    case HIP_API_ID_hipModuleUnload:
+      return true;
+    default:
+      return false;
+    }
+  }
   static void callback(uint32_t domain, uint32_t cid, const void *raw,
                        void *) noexcept {
-    if (inCollector || !raw || domain != ACTIVITY_DOMAIN_HIP_API)
+    if (inCollector || !raw || domain != ACTIVITY_DOMAIN_HIP_API ||
+        !isTrackedLaunchOrCopy(cid))
       return;
     auto &self = instance();
     try {
