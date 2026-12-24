@@ -1,5 +1,7 @@
 #include "TestFixtures.h"
 
+#include "Runtime/BackendAdapter.h"
+
 #include <gtest/gtest.h>
 
 namespace mlir {
