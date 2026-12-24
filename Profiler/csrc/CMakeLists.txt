@@ -13,11 +13,20 @@ if(FLAGPRISM_BACKEND STREQUAL "hcu")
 elseif(FLAGPRISM_BACKEND STREQUAL "amd")
   find_library(FLAGPRISM_AMD_RUNTIME amdhip64
     HINTS "$ENV{HIP_PATH}/lib" "$ENV{ROCM_PATH}/lib" /opt/rocm/lib REQUIRED)
+  # AmdProfiler.cpp uses rocprofiler-sdk (the library behind the rocprofv3
+  # CLI), not RocTracer: see AmdProfiler.h/.cpp for why.
+  find_path(FLAGPRISM_ROCPROFILER_SDK_INCLUDE_DIR rocprofiler-sdk/registration.h
+    HINTS "$ENV{ROCM_PATH}/include" /opt/rocm/include REQUIRED)
+  find_library(FLAGPRISM_ROCPROFILER_SDK_RUNTIME rocprofiler-sdk
+    HINTS "$ENV{ROCM_PATH}/lib" /opt/rocm/lib REQUIRED)
   add_profiler_library(FlagTreeProfilerVendorRegistry
     lib/Profiler/Vendor/AmdProfiler.cpp
     lib/Profiler/Vendor/Adapter.cpp
     lib/Profiler/Vendor/Mode.cpp)
-  target_link_libraries(FlagTreeProfilerVendorRegistry PUBLIC "${FLAGPRISM_AMD_RUNTIME}")
+  target_include_directories(FlagTreeProfilerVendorRegistry SYSTEM PRIVATE
+    "${FLAGPRISM_ROCPROFILER_SDK_INCLUDE_DIR}")
+  target_link_libraries(FlagTreeProfilerVendorRegistry PUBLIC
+    "${FLAGPRISM_AMD_RUNTIME}" "${FLAGPRISM_ROCPROFILER_SDK_RUNTIME}")
 elseif(FLAGPRISM_BACKEND STREQUAL "metax")
   find_path(FLAGPRISM_MACA_INCLUDE_DIR mcpti/mcpti.h HINTS "$ENV{MACA_PATH}/include" /opt/maca/include REQUIRED)
   find_library(FLAGPRISM_MCPTI_LIBRARY mcpti HINTS "$ENV{MACA_PATH}/lib" /opt/maca/lib REQUIRED)

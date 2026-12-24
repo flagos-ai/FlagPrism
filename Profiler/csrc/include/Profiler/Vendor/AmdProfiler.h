@@ -4,10 +4,18 @@
 #include "Utility/Singleton.h"
 namespace proton {
 // Standard ROCm backend (Radeon/Instinct, e.g. W7900/R9700/MI308), as
-// opposed to HcuAdapter which targets Hygon's DTK-flavored HIP runtime. The
-// two share RocTracer's record layout but disagree on how a kernel-dispatch
-// activity is identified and on whether activity device ids already match
-// HIP ordinals; see AmdProfiler.cpp.
+// opposed to HcuAdapter which targets Hygon's DTK-flavored HIP runtime.
+//
+// Built on rocprofiler-sdk (the library behind the `rocprofv3` CLI), not
+// RocTracer: on real AMD hardware/driver builds, RocTracer kernel-dispatch
+// activity records were observed to carry correlation_id=0 regardless of
+// enable order, HIP_API callback scope, or RocTracer's external-correlation
+// push/pop, silently discarding every kernel's device-side metrics
+// (collect() look up by correlation id). rocprofiler-sdk's callback-tracing
+// (HIP_RUNTIME_API) and buffer-tracing (KERNEL_DISPATCH) records were
+// confirmed, via a standalone probe, to share the same
+// correlation_id.internal numbering for the same launch, which is what
+// AmdProfiler.cpp relies on. See AmdProfiler.cpp for the full design.
 class AmdAdapter final : public VendorAdapter, public Singleton<AmdAdapter> {
 public:
   std::string getName() const override { return "amd"; }

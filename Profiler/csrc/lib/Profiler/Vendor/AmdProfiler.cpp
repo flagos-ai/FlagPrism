@@ -1,26 +1,37 @@
 #include "Profiler/Vendor/AmdProfiler.h"
 #include "Context/Context.h"
-#include "Driver/GPU/HipApi.h"
-#include "Driver/GPU/HsaApi.h"
-#include "Driver/GPU/RoctracerApi.h"
 #include "Profiler/Profiler.h"
-#include "hip/amd_detail/hip_runtime_prof.h"
+
+#include <rocprofiler-sdk/buffer.h>
+#include <rocprofiler-sdk/buffer_tracing.h>
+#include <rocprofiler-sdk/callback_tracing.h>
+#include <rocprofiler-sdk/context.h>
+#include <rocprofiler-sdk/fwd.h>
+#include <rocprofiler-sdk/hip.h>
+#include <rocprofiler-sdk/registration.h>
+
+#include <hip/hip_runtime_api.h>
+
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <hip/hip_runtime_api.h>
+#include <map>
 #include <mutex>
-#include <roctracer/roctracer_hip.h>
 #include <set>
 #include <stdexcept>
-#include <sys/syscall.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
+
+// File scope (not namespace proton): also needed by rocprofiler_configure()
+// below, which rocprofiler-sdk requires at global scope.
+static void checkRocprofiler(rocprofiler_status_t status, const char *op) {
+  if (status != ROCPROFILER_STATUS_SUCCESS)
+    throw std::runtime_error(std::string(op) + ": rocprofiler-sdk status " +
+                             std::to_string(int(status)));
+}
 
 namespace proton {
 namespace {
+
 thread_local std::vector<RuntimeTraceEventKey> scopes;
 thread_local bool inCollector = false;
 struct CollectorGuard {
@@ -28,55 +39,71 @@ struct CollectorGuard {
   CollectorGuard() { inCollector = true; }
   ~CollectorGuard() { inCollector = previous; }
 };
+
 void checkHip(hipError_t status, const char *op) {
   if (status != hipSuccess)
     throw std::runtime_error(std::string(op) + ": " +
                              hipGetErrorString(status));
 }
 
-// RocTracer activity records number devices by HSA driver node id, which can
-// disagree with the HIP ordinal when non-GPU or non-visible HSA agents (an
-// APU's CPU agent, an iGPU ahead of a discrete card, agents hidden by
-// HIP_VISIBLE_DEVICES) sort earlier. Map back to the HIP ordinal the same
-// way CUDA/CUPTI's device ids already align with their runtime: subtract the
-// lowest GPU node id observed. DTK's HcuProfiler skips this because its
-// activity records already report HIP ordinals directly.
-class DeviceIdMap : public Singleton<DeviceIdMap> {
+// rocprofiler_agent_id_t is an opaque handle, not a HIP device ordinal.
+// rocprofiler-sdk documents logical_node_type_id as the index among agents
+// of the same type (0 for the first GPU, 1 for the second, ...), matching
+// HIP's own device ordinal assignment; build the mapping once.
+class AgentDeviceMap : public Singleton<AgentDeviceMap> {
 public:
-  DeviceIdMap() = default;
-  int toHipOrdinal(int id) {
-    std::call_once(offsetFlag, [this]() { initOffset(); });
-    return id - offset;
+  AgentDeviceMap() = default;
+  void build() {
+    std::call_once(built, [this]() {
+      rocprofiler_query_available_agents(
+          ROCPROFILER_AGENT_INFO_VERSION_0,
+          [](rocprofiler_agent_version_t, const void **agents,
+             size_t numAgents, void *data) {
+            auto &self = *static_cast<AgentDeviceMap *>(data);
+            for (size_t i = 0; i < numAgents; ++i) {
+              const auto *agent =
+                  static_cast<const rocprofiler_agent_v0_t *>(agents[i]);
+              if (agent->type == ROCPROFILER_AGENT_TYPE_GPU)
+                self.map[agent->id.handle] = agent->logical_node_type_id;
+            }
+            return ROCPROFILER_STATUS_SUCCESS;
+          },
+          sizeof(rocprofiler_agent_v0_t), this);
+    });
+  }
+  int toHipOrdinal(rocprofiler_agent_id_t id) {
+    auto it = map.find(id.handle);
+    return it == map.end() ? -1 : it->second;
   }
 
 private:
-  void initOffset() {
-    hsa::iterateAgents(
-        [](hsa_agent_t agent, void *data) {
-          auto &offset = *static_cast<int *>(data);
-          int nodeId;
-          hsa::agentGetInfo<true>(
-              agent,
-              static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DRIVER_NODE_ID),
-              &nodeId);
-          int deviceType;
-          hsa::agentGetInfo<true>(
-              agent, static_cast<hsa_agent_info_t>(HSA_AGENT_INFO_DEVICE),
-              &deviceType);
-          if ((nodeId < offset) && (deviceType == HSA_DEVICE_TYPE_GPU))
-            offset = nodeId;
-          return HSA_STATUS_SUCCESS;
-        },
-        &offset);
-  }
-
-  std::once_flag offsetFlag;
-  int offset = 0x7fffffff;
+  std::once_flag built;
+  std::unordered_map<uint64_t, int> map;
 };
 
-bool isKernelActivity(const roctracer_record_t *activity) {
-  return activity->kind == kHipVdiCommandTask ||
-         activity->kind == kHipVdiCommandKernel;
+// Launch/copy APIs that can produce a correlated buffer-tracing record
+// (kernel dispatch or memory copy/set). Engaging the heavier per-call
+// bookkeeping (session membership, hipGetDevice, Launch construction) only
+// for these, not every HIP_RUNTIME_API callback, keeps the ENTER-phase
+// callback cheap for the many unrelated APIs (hipGetDevice,
+// hipPointerGetAttribute, ...) that fire around every real launch.
+bool isTrackedLaunchOrCopy(rocprofiler_hip_runtime_api_id_t op) {
+  switch (op) {
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchKernel:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipLaunchKernel:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipExtLaunchKernel:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipLaunchCooperativeKernel:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipGraphLaunch:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipMemcpyAsync:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipMemcpy:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipMemsetAsync:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipMemset:
+  case ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleUnload:
+    return true;
+  default:
+    return false;
+  }
 }
 
 class AmdProfiler final : public Profiler,
@@ -88,12 +115,24 @@ public:
     queryOccupancy = occupancy;
     queryResources = resources;
   }
+
+  // Called once, from rocprofiler_configure()'s tool-init callback, the
+  // first time this process touches HIP/HSA (observed to fire even when
+  // rocprofiler-sdk is only explicitly linked in, not preloaded as a
+  // separate tool, and even after the caller already created HIP contexts).
+  void registerRocprofiler(rocprofiler_context_id_t ctx,
+                           rocprofiler_buffer_id_t buf) {
+    context = ctx;
+    buffer = buf;
+    ready = true;
+  }
+
   VendorProfileArtifact collect(const SessionProfileMetadata &meta,
                                 const VendorProfilePlan &plan) {
     std::lock_guard<std::mutex> lock(eventMutex);
     VendorProfileArtifact result;
     result.backend = "amd";
-    result.importer = "amd_roctracer";
+    result.importer = "amd_rocprofiler_sdk";
     result.requestedMetrics = plan.requested.vendorMetrics;
     result.enabledMetrics = plan.enabledVendorMetrics;
     result.degradeReasons = plan.degradeReasons;
@@ -112,8 +151,7 @@ public:
         association.note = launch.error;
         association.metrics["amd.kernel_duration_ns"] =
             double(event.endTimeNs - event.startTimeNs);
-      }
-      if (!kernel) {
+      } else {
         const auto kind =
             std::get<std::string>(event.vendorMetrics.at("amd.activity_kind"));
         if (kind == "host_api")
@@ -165,12 +203,22 @@ public:
     return result;
   }
 
+  static void hipApiCallback(rocprofiler_callback_tracing_record_t record,
+                             rocprofiler_user_data_t *, void *) noexcept;
+  static void bufferCallback(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
+                             rocprofiler_record_header_t **headers,
+                             size_t numHeaders, void *, uint64_t) noexcept;
+
+  rocprofiler_context_id_t context{0};
+  rocprofiler_buffer_id_t buffer{0};
+  bool ready = false;
+
 private:
   struct Launch {
     RuntimeTraceEventKey scope;
     std::set<std::string> sessions;
     hipFunction_t function = nullptr;
-    uint64_t threads = 0, shared = 0, epoch = 0;
+    uint64_t threads = 0, shared = 0;
     std::map<std::string, MetricValueType> metrics;
     std::string error;
     int device = 0;
@@ -181,10 +229,9 @@ private:
   std::unordered_map<uint64_t, Launch> launches;
   std::vector<RuntimeTraceEventKey> events;
   std::set<int> devices;
-  uint64_t moduleEpoch = 0;
   bool runtimeEvents = false, queryOccupancy = false, queryResources = false;
-  bool poolOpen = false, callbackEnabled = false, opsEnabled = false;
   std::string callbackError;
+
   void startOp(const Scope &scope) override {
     RuntimeTraceEventKey event;
     event.scopeId = scope.scopeId;
@@ -195,203 +242,7 @@ private:
     if (!scopes.empty())
       scopes.pop_back();
   }
-  // Real ROCm's kernel-dispatch activity record only carries a correlation
-  // id matching the launching API call when the HIP_API callback does
-  // negligible work for the many unrelated APIs (hipGetDevice,
-  // hipPointerGetAttribute, ...) that fire around every launch; engaging the
-  // full per-call Launch/session bookkeeping for all of them (as this
-  // function originally did, ported from HcuProfiler.cpp) was consistently
-  // observed to leave every dispatch's correlation_id at 0 on real AMD
-  // hardware. Restrict the heavy path to the APIs that can actually produce
-  // a correlated device activity record, matching the set the legacy
-  // RoctracerProfiler.cpp's matchKernelCbId() engages with.
-  static bool isTrackedLaunchOrCopy(uint32_t cid) {
-    switch (cid) {
-    case HIP_API_ID_hipModuleLaunchKernel:
-    case HIP_API_ID_hipLaunchKernel:
-    case HIP_API_ID_hipExtLaunchKernel:
-    case HIP_API_ID_hipLaunchCooperativeKernel:
-    case HIP_API_ID_hipModuleLaunchCooperativeKernel:
-    case HIP_API_ID_hipGraphLaunch:
-    case HIP_API_ID_hipMemcpyAsync:
-    case HIP_API_ID_hipMemcpy:
-    case HIP_API_ID_hipMemsetAsync:
-    case HIP_API_ID_hipMemset:
-    case HIP_API_ID_hipModuleUnload:
-      return true;
-    default:
-      return false;
-    }
-  }
-  static void callback(uint32_t domain, uint32_t cid, const void *raw,
-                       void *) noexcept {
-    if (inCollector || !raw || domain != ACTIVITY_DOMAIN_HIP_API ||
-        !isTrackedLaunchOrCopy(cid))
-      return;
-    auto &self = instance();
-    try {
-      CollectorGuard guard;
-      const auto &data = *static_cast<const hip_api_data_t *>(raw);
-      if (data.phase == ACTIVITY_API_PHASE_EXIT) {
-        // Experiment: real ROCm's kernel-dispatch activity record reports
-        // correlation_id=0 unless the launching API's correlation id is
-        // explicitly pushed as the external correlation id around it; DTK
-        // does not need this (HcuProfiler.cpp does not push/pop), but this
-        // is the one documented RocTracer mechanism for threading a
-        // correlation id onto an otherwise-async dispatch record.
-        activity_correlation_id_t poppedId = 0;
-        roctracer::activityPopExternalCorrelationId<true>(&poppedId);
-        if (!self.runtimeEvents)
-          return;
-        roctracer_timestamp_t end = 0;
-        roctracer::getTimestamp<true>(&end);
-        std::lock_guard<std::mutex> lock(self.eventMutex);
-        auto it = self.launches.find(data.correlation_id);
-        if (it != self.launches.end() && end > it->second.begin) {
-          RuntimeTraceEventKey event;
-          event.correlationId = data.correlation_id;
-          event.startTimeNs = it->second.begin;
-          event.endTimeNs = end;
-          event.opName = it->second.apiName;
-          event.deviceId = it->second.device;
-          event.streamId = 1000000ULL + uint64_t(syscall(SYS_gettid));
-          event.vendorMetrics["amd.activity_kind"] = std::string("host_api");
-          event.vendorMetrics["amd.timestamp_source"] =
-              std::string("roctracer_callback_host");
-          event.vendorMetrics["amd.host_thread_id"] =
-              uint64_t(syscall(SYS_gettid));
-          self.events.push_back(std::move(event));
-        }
-        return;
-      }
-      if (data.phase != ACTIVITY_API_PHASE_ENTER)
-        return;
-      Launch launch;
-      if (!scopes.empty())
-        launch.scope = scopes.back();
-      {
-        std::shared_lock<std::shared_mutex> lock(self.mutex);
-        for (auto *d : self.dataSet)
-          launch.sessions.insert(d->getPath());
-      }
-      int device = -1;
-      if (!launch.sessions.empty())
-        checkHip(hipGetDevice(&device), "get launch device");
-      launch.device = device;
-      if (self.runtimeEvents && !launch.sessions.empty()) {
-        roctracer::getTimestamp<true>(&launch.begin);
-        const char *name = roctracer::getOpString(domain, cid, 0);
-        launch.apiName = name ? name : "hip_api";
-        if (cid == HIP_API_ID_hipMemcpyAsync) {
-          launch.memoryKind = "memcpy";
-          launch.bytes = data.args.hipMemcpyAsync.sizeBytes;
-          launch.copyKind = data.args.hipMemcpyAsync.kind;
-        } else if (cid == HIP_API_ID_hipMemcpy) {
-          launch.memoryKind = "memcpy";
-          launch.bytes = data.args.hipMemcpy.sizeBytes;
-          launch.copyKind = data.args.hipMemcpy.kind;
-        } else if (cid == HIP_API_ID_hipMemsetAsync) {
-          launch.memoryKind = "memset";
-          launch.bytes = data.args.hipMemsetAsync.sizeBytes;
-        } else if (cid == HIP_API_ID_hipMemset) {
-          launch.memoryKind = "memset";
-          launch.bytes = data.args.hipMemset.sizeBytes;
-        }
-      }
-      if (cid == HIP_API_ID_hipModuleLaunchKernel) {
-        const auto &p = data.args.hipModuleLaunchKernel;
-        launch.function = p.f;
-        launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
-        launch.shared = p.sharedMemBytes;
-        launch.metrics = {{"amd.grid_x", uint64_t(p.gridDimX)},
-                          {"amd.grid_y", uint64_t(p.gridDimY)},
-                          {"amd.grid_z", uint64_t(p.gridDimZ)},
-                          {"amd.block_x", uint64_t(p.blockDimX)},
-                          {"amd.block_y", uint64_t(p.blockDimY)},
-                          {"amd.block_z", uint64_t(p.blockDimZ)},
-                          {"amd.dynamic_shared_memory_bytes", launch.shared}};
-      }
-      roctracer::activityPushExternalCorrelationId<true>(data.correlation_id);
-      std::lock_guard<std::mutex> lock(self.eventMutex);
-      if (cid == HIP_API_ID_hipModuleUnload)
-        ++self.moduleEpoch;
-      launch.epoch = self.moduleEpoch;
-      if (device >= 0)
-        self.devices.insert(device);
-      // Retain launch-time membership; delayed buffers must not include paused
-      // work.
-      if (!launch.sessions.empty())
-        self.launches[data.correlation_id] = std::move(launch);
-    } catch (const std::exception &e) {
-      std::lock_guard<std::mutex> lock(self.eventMutex);
-      self.callbackError = e.what();
-    }
-  }
-  static void activity(const char *begin, const char *end, void *) noexcept {
-    auto &self = instance();
-    try {
-      CollectorGuard guard;
-      std::lock_guard<std::mutex> lock(self.eventMutex);
-      auto *record = reinterpret_cast<const roctracer_record_t *>(begin);
-      while (reinterpret_cast<const char *>(record) < end) {
-        if (getenv("FLAGPRISM_AMD_DEBUG_ACTIVITY"))
-          fprintf(stderr,
-                  "[amd-debug] domain=%d op=%d kind=%d corr=%lu dev=%d "
-                  "begin=%lu end=%lu\n",
-                  int(record->domain), int(record->op), int(record->kind),
-                  (unsigned long)record->correlation_id,
-                  record->domain == ACTIVITY_DOMAIN_HIP_API
-                      ? -1
-                      : int(record->device_id),
-                  (unsigned long)record->begin_ns,
-                  (unsigned long)record->end_ns);
-        const bool kernel = isKernelActivity(record);
-        if (kernel || self.runtimeEvents) {
-          if (record->end_ns <= record->begin_ns) {
-            if (kernel)
-              self.callbackError = "AMD kernel has invalid device timestamps";
-          } else {
-            RuntimeTraceEventKey event;
-            event.correlationId = record->correlation_id;
-            event.startTimeNs = record->begin_ns;
-            event.endTimeNs = record->end_ns;
-            if (record->domain == ACTIVITY_DOMAIN_HIP_API) {
-              event.streamId = 1000000ULL + record->thread_id;
-              event.vendorMetrics["amd.activity_kind"] =
-                  std::string("host_api");
-              event.vendorMetrics["amd.host_thread_id"] =
-                  uint64_t(record->thread_id);
-            } else {
-              event.deviceId =
-                  DeviceIdMap::instance().toHipOrdinal(record->device_id);
-              event.streamId = record->queue_id;
-              if (!kernel) {
-                event.vendorMetrics["amd.activity_kind"] =
-                    std::string("device_activity");
-                event.vendorMetrics["amd.operation"] = uint64_t(record->op);
-                // Byte counts for copy/memset activities come from the
-                // correlated HIP API arguments (see callback() above), not
-                // this union: ROCm's own copy-record union only disambiguates
-                // by the kind field this tree does not key on, so treat it
-                // the same conservative way as the DTK path.
-              }
-            }
-            const char *name =
-                kernel ? record->kernel_name
-                       : roctracer::getOpString(record->domain, record->op,
-                                                record->kind);
-            event.opName =
-                name ? name : (kernel ? "amd_kernel" : "amd_activity");
-            self.events.push_back(std::move(event));
-          }
-        }
-        roctracer::getNextRecord<true>(record, &record);
-      }
-    } catch (const std::exception &e) {
-      std::lock_guard<std::mutex> lock(self.eventMutex);
-      self.callbackError = e.what();
-    }
-  }
+
   void resolveResources() {
     std::lock_guard<std::mutex> lock(eventMutex);
     for (const auto &event : events) {
@@ -404,9 +255,9 @@ private:
       if (!launch.error.empty() ||
           launch.metrics.count("amd.registers_per_thread"))
         continue;
-      if (!launch.function || !launch.threads || launch.epoch != moduleEpoch) {
-        launch.error = "Function/geometry unavailable, graph replay, or module "
-                       "unloaded before query";
+      if (!launch.function || !launch.threads) {
+        launch.error = "Function/geometry unavailable (not a "
+                       "hipModuleLaunchKernel-style launch, or graph replay)";
         continue;
       }
       auto status = hipSetDevice(event.deviceId);
@@ -449,53 +300,22 @@ private:
         launch.error = hipGetErrorString(status);
     }
   }
-  void cleanup() {
-    if (opsEnabled) {
-      roctracer::disableDomainActivity<true>(ACTIVITY_DOMAIN_HIP_OPS);
-      opsEnabled = false;
-    }
-    if (callbackEnabled) {
-      roctracer::disableDomainCallback<true>(ACTIVITY_DOMAIN_HIP_API);
-      callbackEnabled = false;
-    }
-    if (poolOpen) {
-      roctracer::closePool<true>();
-      poolOpen = false;
-    }
-  }
+
   void doStart() override {
+    if (!ready)
+      throw std::runtime_error(
+          "rocprofiler-sdk context not ready: no HIP/HSA activity observed "
+          "yet in this process (rocprofiler_configure has not run)");
     CollectorGuard guard;
     {
       std::lock_guard<std::mutex> lock(eventMutex);
       events.clear();
       launches.clear();
       devices.clear();
-      moduleEpoch = 0;
       callbackError.clear();
     }
-    try {
-      // Order matters: the legacy RoctracerProfiler enables the HIP_API
-      // callback before opening the activity pool, and genuine ROCm's
-      // kernel-dispatch activity records only carry a correlation id that
-      // matches the launching HIP_API call when started in that order.
-      // Opening the pool first (as DTK's HcuProfiler does, and as this file
-      // was first ported) left every dispatch's correlation_id at 0 on real
-      // AMD hardware, silently discarding kernel timing in collect().
-      roctracer::enableDomainCallback<true>(ACTIVITY_DOMAIN_HIP_API, callback,
-                                            nullptr);
-      callbackEnabled = true;
-      roctracer_properties_t properties{};
-      properties.buffer_size = 8 * 1024 * 1024;
-      properties.buffer_callback_fun = activity;
-      roctracer::openPool<true>(&properties);
-      poolOpen = true;
-      roctracer::enableDomainActivity<true>(ACTIVITY_DOMAIN_HIP_OPS);
-      opsEnabled = true;
-      roctracer::start();
-    } catch (...) {
-      cleanup();
-      throw;
-    }
+    AgentDeviceMap::instance().build();
+    checkRocprofiler(rocprofiler_start_context(context), "start context");
   }
   void doFlush() override {
     CollectorGuard guard;
@@ -515,24 +335,10 @@ private:
       checkHip(hipSetDevice(device), "select flush device");
       checkHip(hipDeviceSynchronize(), "synchronize flush device");
     }
-    // A flush that lands while RocTracer's buffer-writer thread is still
-    // mid-write for a just-completed dispatch silently drops that record
-    // instead of waiting for it (the legacy RoctracerProfiler's
-    // Correlation::flush retries for the same reason). Retry until a pass
-    // adds no new events, bounded so a genuinely idle session still returns
-    // promptly.
-    for (int attempt = 0, lastCount = -1; attempt < 50; ++attempt) {
-      roctracer::flushActivity<true>();
-      int count;
-      {
-        std::lock_guard<std::mutex> lock(eventMutex);
-        count = int(events.size());
-      }
-      if (count == lastCount)
-        break;
-      lastCount = count;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    checkRocprofiler(rocprofiler_flush_buffer(buffer), "flush buffer");
+    // Give the buffer-writer thread a short window to deliver records for
+    // dispatches that completed right at flush time.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (queryOccupancy || queryResources)
       resolveResources();
     std::lock_guard<std::mutex> lock(eventMutex);
@@ -541,19 +347,165 @@ private:
   }
   void doStop() override {
     CollectorGuard guard;
-    roctracer::stop();
-    cleanup();
+    checkRocprofiler(rocprofiler_stop_context(context), "stop context");
   }
 };
+
+void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
+                                 rocprofiler_user_data_t *,
+                                 void *) noexcept {
+  if (inCollector ||
+      record.kind != ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API)
+    return;
+  auto &self = instance();
+  try {
+    CollectorGuard guard;
+    const auto correlationId = record.correlation_id.internal;
+    const auto op =
+        rocprofiler_hip_runtime_api_id_t(record.operation);
+    if (record.phase == ROCPROFILER_CALLBACK_PHASE_EXIT) {
+      if (!self.runtimeEvents || !isTrackedLaunchOrCopy(op))
+        return;
+      rocprofiler_timestamp_t end = 0;
+      rocprofiler_get_timestamp(&end);
+      std::lock_guard<std::mutex> lock(self.eventMutex);
+      auto it = self.launches.find(correlationId);
+      if (it != self.launches.end() && end > it->second.begin) {
+        RuntimeTraceEventKey event;
+        event.correlationId = correlationId;
+        event.startTimeNs = it->second.begin;
+        event.endTimeNs = end;
+        event.opName = it->second.apiName;
+        event.deviceId = it->second.device;
+        event.streamId = 1000000ULL + uint64_t(record.thread_id);
+        event.vendorMetrics["amd.activity_kind"] = std::string("host_api");
+        event.vendorMetrics["amd.timestamp_source"] =
+            std::string("rocprofiler_sdk_callback_host");
+        event.vendorMetrics["amd.host_thread_id"] =
+            uint64_t(record.thread_id);
+        self.events.push_back(std::move(event));
+      }
+      return;
+    }
+    if (record.phase != ROCPROFILER_CALLBACK_PHASE_ENTER ||
+        !isTrackedLaunchOrCopy(op))
+      return;
+    Launch launch;
+    if (!scopes.empty())
+      launch.scope = scopes.back();
+    {
+      std::shared_lock<std::shared_mutex> lock(self.mutex);
+      for (auto *d : self.dataSet)
+        launch.sessions.insert(d->getPath());
+    }
+    int device = -1;
+    if (!launch.sessions.empty())
+      checkHip(hipGetDevice(&device), "get launch device");
+    launch.device = device;
+    if (self.runtimeEvents && !launch.sessions.empty()) {
+      rocprofiler_get_timestamp(&launch.begin);
+      launch.apiName = "hip_api";
+    }
+    auto *data =
+        static_cast<rocprofiler_callback_tracing_hip_api_data_t *>(
+            record.payload);
+    if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipMemcpyAsync) {
+      launch.memoryKind = "memcpy";
+      launch.bytes = data->args.hipMemcpyAsync.sizeBytes;
+      launch.copyKind = data->args.hipMemcpyAsync.kind;
+    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipMemcpy) {
+      launch.memoryKind = "memcpy";
+      launch.bytes = data->args.hipMemcpy.sizeBytes;
+      launch.copyKind = data->args.hipMemcpy.kind;
+    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipMemsetAsync) {
+      launch.memoryKind = "memset";
+      launch.bytes = data->args.hipMemsetAsync.sizeBytes;
+    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipMemset) {
+      launch.memoryKind = "memset";
+      launch.bytes = data->args.hipMemset.sizeBytes;
+    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchKernel) {
+      const auto &p = data->args.hipModuleLaunchKernel;
+      launch.function = p.func;
+      launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
+      launch.shared = p.sharedMemBytes;
+      launch.metrics = {{"amd.grid_x", uint64_t(p.gridDimX)},
+                        {"amd.grid_y", uint64_t(p.gridDimY)},
+                        {"amd.grid_z", uint64_t(p.gridDimZ)},
+                        {"amd.block_x", uint64_t(p.blockDimX)},
+                        {"amd.block_y", uint64_t(p.blockDimY)},
+                        {"amd.block_z", uint64_t(p.blockDimZ)},
+                        {"amd.dynamic_shared_memory_bytes", launch.shared}};
+    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel) {
+      const auto &p = data->args.hipModuleLaunchCooperativeKernel;
+      launch.function = p.func;
+      launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
+      launch.shared = p.sharedMemBytes;
+      launch.metrics = {{"amd.grid_x", uint64_t(p.gridDimX)},
+                        {"amd.grid_y", uint64_t(p.gridDimY)},
+                        {"amd.grid_z", uint64_t(p.gridDimZ)},
+                        {"amd.block_x", uint64_t(p.blockDimX)},
+                        {"amd.block_y", uint64_t(p.blockDimY)},
+                        {"amd.block_z", uint64_t(p.blockDimZ)},
+                        {"amd.dynamic_shared_memory_bytes", launch.shared}};
+    }
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    if (device >= 0)
+      self.devices.insert(device);
+    if (!launch.sessions.empty())
+      self.launches[correlationId] = std::move(launch);
+  } catch (const std::exception &e) {
+    auto &s = instance();
+    std::lock_guard<std::mutex> lock(s.eventMutex);
+    s.callbackError = e.what();
+  }
+}
+
+void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
+                                 rocprofiler_buffer_id_t,
+                                 rocprofiler_record_header_t **headers,
+                                 size_t numHeaders, void *,
+                                 uint64_t) noexcept {
+  auto &self = instance();
+  try {
+    CollectorGuard guard;
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    for (size_t i = 0; i < numHeaders; ++i) {
+      auto *header = headers[i];
+      if (header->category != ROCPROFILER_BUFFER_CATEGORY_TRACING ||
+          header->kind != ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH)
+        continue;
+      auto *rec = static_cast<rocprofiler_buffer_tracing_kernel_dispatch_record_t *>(
+          header->payload);
+      if (rec->end_timestamp <= rec->start_timestamp) {
+        self.callbackError = "AMD kernel has invalid device timestamps";
+        continue;
+      }
+      RuntimeTraceEventKey event;
+      event.correlationId = rec->correlation_id.internal;
+      event.startTimeNs = rec->start_timestamp;
+      event.endTimeNs = rec->end_timestamp;
+      event.deviceId =
+          AgentDeviceMap::instance().toHipOrdinal(rec->dispatch_info.agent_id);
+      event.streamId = rec->dispatch_info.queue_id.handle;
+      self.events.push_back(std::move(event));
+    }
+  } catch (const std::exception &e) {
+    std::lock_guard<std::mutex> lock(self.eventMutex);
+    self.callbackError = e.what();
+  }
+}
+
 class AmdImporter final : public VendorMetricsImporter {
 public:
-  std::string getName() const override { return "amd_roctracer"; }
+  std::string getName() const override { return "amd_rocprofiler_sdk"; }
   VendorProfileArtifact import(const SessionProfileMetadata &m,
                                const VendorProfilePlan &p) const override {
     return AmdProfiler::instance().collect(m, p);
   }
 };
+
 } // namespace
+
 VendorProfilePlan
 AmdAdapter::makePlan(const VendorProfileOptions &options) const {
   VendorProfilePlan plan;
@@ -583,6 +535,7 @@ AmdAdapter::makePlan(const VendorProfileOptions &options) const {
   }
   return plan;
 }
+
 void AmdAdapter::configureRuntimeProfiler(const std::string &,
                                           const VendorProfilePlan &plan) const {
   auto it = plan.requested.adapterOptions.find("runtime_events");
@@ -608,10 +561,72 @@ void AmdAdapter::configureRuntimeProfiler(const std::string &,
       std::find(enabled.begin(), enabled.end(), "resource_usage") !=
           enabled.end());
 }
+
 Profiler *AmdAdapter::getRuntimeProfiler() const {
   return &AmdProfiler::instance();
 }
+
 std::unique_ptr<VendorMetricsImporter> AmdAdapter::createImporter() const {
   return std::make_unique<AmdImporter>();
 }
+
 } // namespace proton
+
+// rocprofiler-sdk tool registration entry point. The ROCm runtime discovers
+// and invokes this via librocprofiler-register's auto-discovery the first
+// time this process touches HIP/HSA, regardless of whether this file is a
+// preloaded "tool" library or (as here) linked into an already-running
+// Python extension module; confirmed with a standalone probe that this
+// fires correctly even after the caller (PyTorch) already initialized HIP.
+// Must have default visibility despite the rest of this library building
+// with -fvisibility=hidden.
+namespace {
+
+int amdToolInit(rocprofiler_client_finalize_t, void *) {
+  auto &profiler = proton::AmdProfiler::instance();
+  rocprofiler_context_id_t ctx{0};
+  checkRocprofiler(rocprofiler_create_context(&ctx), "create context");
+  rocprofiler_buffer_id_t buf{0};
+  checkRocprofiler(
+      rocprofiler_create_buffer(ctx, 8 * 1024 * 1024, 2048,
+                                ROCPROFILER_BUFFER_POLICY_LOSSLESS,
+                                &proton::AmdProfiler::bufferCallback, nullptr,
+                                &buf),
+      "create buffer");
+  checkRocprofiler(
+      rocprofiler_configure_buffer_tracing_service(
+          ctx, ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH, nullptr, 0, buf),
+      "configure buffer tracing service");
+  checkRocprofiler(
+      rocprofiler_configure_callback_tracing_service(
+          ctx, ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API, nullptr, 0,
+          &proton::AmdProfiler::hipApiCallback, nullptr),
+      "configure callback tracing service");
+  // Leave the context stopped: proton::AmdProfiler::doStart()/doStop()
+  // start/stop it in step with profiler.start()/finalize() sessions.
+  profiler.registerRocprofiler(ctx, buf);
+  return 0;
+}
+
+void amdToolFini(void *) {}
+
+} // namespace
+
+extern "C" rocprofiler_tool_configure_result_t *
+rocprofiler_configure(uint32_t /*version*/, const char * /*runtime_version*/,
+                      uint32_t priority,
+                      rocprofiler_client_id_t *client_id) ROCPROFILER_PUBLIC_API;
+
+extern "C" rocprofiler_tool_configure_result_t *
+rocprofiler_configure(uint32_t /*version*/, const char * /*runtime_version*/,
+                      uint32_t priority, rocprofiler_client_id_t *client_id) {
+  // Multiple tools (e.g. an external rocprofv3 wrapping this same process)
+  // can register; let any higher-priority tool take over without failing.
+  if (priority > 0)
+    return nullptr;
+  client_id->name = "FlagPrismAmd";
+  static auto cfg = rocprofiler_tool_configure_result_t{
+      sizeof(rocprofiler_tool_configure_result_t), &amdToolInit, &amdToolFini,
+      nullptr};
+  return &cfg;
+}
