@@ -15,8 +15,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
@@ -502,14 +500,8 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
   try {
     CollectorGuard guard;
     std::lock_guard<std::mutex> lock(self.eventMutex);
-    if (getenv("FLAGPRISM_AMD_DEBUG_BUFFER"))
-      fprintf(stderr, "[amd-buf-debug] bufferCallback invoked, numHeaders=%zu\n",
-              numHeaders);
     for (size_t i = 0; i < numHeaders; ++i) {
       auto *header = headers[i];
-      if (getenv("FLAGPRISM_AMD_DEBUG_BUFFER"))
-        fprintf(stderr, "[amd-buf-debug]   header[%zu] category=%d kind=%d\n", i,
-                int(header->category), int(header->kind));
       if (header->category != ROCPROFILER_BUFFER_CATEGORY_TRACING ||
           header->kind != ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH)
         continue;
