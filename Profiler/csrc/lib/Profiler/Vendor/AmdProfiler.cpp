@@ -432,6 +432,7 @@ private:
   // then reported unavailable with a clear reason instead of a thrown
   // exception, matching this project's "no placeholder success" policy.
   bool attachFailed = false;
+  bool firstStartSettled = false;
 
   void doStart() override {
     if (!ready) {
@@ -448,6 +449,20 @@ private:
       callbackError.clear();
     }
     checkRocprofiler(rocprofiler_start_context(context), "start context");
+    if (!firstStartSettled) {
+      // rocprofiler-sdk installs its HSA queue interception lazily, on the
+      // very first rocprofiler_start_context() call in the process. A
+      // kernel dispatched immediately after that first call can race ahead
+      // of the interception being installed and silently produce no
+      // KERNEL_DISPATCH/MEMORY_COPY buffer record for that one dispatch
+      // (confirmed empirically: host-side HIP_RUNTIME_API callback tracing
+      // is unaffected, since it is wired up once at process attach, not
+      // per-queue, so its event for the same launch still arrives). Give
+      // the interception a brief settle window; this is paid once per
+      // process on the very first session, not once per session.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      firstStartSettled = true;
+    }
   }
   void doFlush() override {
     if (attachFailed)
