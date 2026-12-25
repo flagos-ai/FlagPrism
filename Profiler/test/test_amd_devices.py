@@ -31,13 +31,20 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 
 def test_multidevice_attribution_no_cross_contamination(tmp_path):
-    ndev = torch.cuda.device_count()
-    if ndev < 2:
-        pytest.skip("at least two amd devices required")
+    # Some hosts expose an integrated/APU graphics device alongside the real
+    # discrete GPU(s) (torch.cuda sees it as an ordinary extra device); it
+    # isn't a real compute-capable Triton target and running a kernel on it
+    # segfaults, so only genuine discrete GPUs are used here.
+    devices = [
+        i for i in range(torch.cuda.device_count())
+        if not torch.cuda.get_device_properties(i).is_integrated
+    ]
+    if len(devices) < 2:
+        pytest.skip("at least two discrete amd devices required")
     n = 1 << 20
     grid = (triton.cdiv(n, 1024), )
     tensors = {}
-    for dev in range(ndev):
+    for dev in devices:
         torch.cuda.set_device(dev)
         x = torch.randn(n, device=f"cuda:{dev}", dtype=torch.float32)
         y = torch.randn(n, device=f"cuda:{dev}", dtype=torch.float32)
@@ -55,11 +62,11 @@ def test_multidevice_attribution_no_cross_contamination(tmp_path):
         # per-device blocks) to stress correlation-id/device-id attribution
         # under concurrent multi-GPU activity, with every device visible.
         for _ in range(3):
-            for dev in range(ndev):
+            for dev in devices:
                 torch.cuda.set_device(dev)
                 x, y, out = tensors[dev]
                 add_kernel[grid](x, y, out, n, BLOCK=1024)
-        for dev in range(ndev):
+        for dev in devices:
             torch.cuda.synchronize(dev)
     finally:
         profiler.finalize(session)
@@ -71,4 +78,4 @@ def test_multidevice_attribution_no_cross_contamination(tmp_path):
         if a["source"] == "amd_activity":
             device_counts.setdefault(a["runtime_event"]["device_id"], 0)
             device_counts[a["runtime_event"]["device_id"]] += 1
-    assert device_counts == {dev: 3 for dev in range(ndev)}
+    assert device_counts == {dev: 3 for dev in devices}
