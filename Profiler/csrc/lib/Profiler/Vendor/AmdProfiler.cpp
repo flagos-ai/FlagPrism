@@ -432,7 +432,6 @@ private:
   // then reported unavailable with a clear reason instead of a thrown
   // exception, matching this project's "no placeholder success" policy.
   bool attachFailed = false;
-  bool firstStartSettled = false;
 
   void doStart() override {
     if (!ready) {
@@ -449,20 +448,6 @@ private:
       callbackError.clear();
     }
     checkRocprofiler(rocprofiler_start_context(context), "start context");
-    if (!firstStartSettled) {
-      // rocprofiler-sdk installs its HSA queue interception lazily, on the
-      // very first rocprofiler_start_context() call in the process. A
-      // kernel dispatched immediately after that first call can race ahead
-      // of the interception being installed and silently produce no
-      // KERNEL_DISPATCH/MEMORY_COPY buffer record for that one dispatch
-      // (confirmed empirically: host-side HIP_RUNTIME_API callback tracing
-      // is unaffected, since it is wired up once at process attach, not
-      // per-queue, so its event for the same launch still arrives). Give
-      // the interception a brief settle window; this is paid once per
-      // process on the very first session, not once per session.
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      firstStartSettled = true;
-    }
   }
   void doFlush() override {
     if (attachFailed)
@@ -484,10 +469,36 @@ private:
       checkHip(hipSetDevice(device), "select flush device");
       checkHip(hipDeviceSynchronize(), "synchronize flush device");
     }
-    checkRocprofiler(rocprofiler_flush_buffer(buffer), "flush buffer");
-    // Give the buffer-writer thread a short window to deliver records for
-    // dispatches that completed right at flush time.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // Flush and poll: give the buffer-writer thread a chance to deliver
+    // records for dispatches that completed right at flush time. A single
+    // fixed delay is not reliable -- reproduced empirically on real
+    // hardware (most often for the very first tracked dispatch in a
+    // process): a kernel-dispatch record can arrive well after a short
+    // delay, and in rare cases not within any bounded wait this profiler
+    // controls at all (root cause not fully pinned down; suspected to be
+    // a rocprofiler-sdk/HSA-level race installing queue interception,
+    // since the paired host-side HIP_RUNTIME_API callback for the same
+    // launch is unaffected). Retry while the event count keeps growing,
+    // bounded so a persistently stalled delivery can't hang finalize()
+    // indefinitely; this measurably reduces but does not eliminate the
+    // chance of losing a dispatch's device-side record.
+    size_t previousEventCount;
+    {
+      std::lock_guard<std::mutex> lock(eventMutex);
+      previousEventCount = events.size();
+    }
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      checkRocprofiler(rocprofiler_flush_buffer(buffer), "flush buffer");
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      size_t currentEventCount;
+      {
+        std::lock_guard<std::mutex> lock(eventMutex);
+        currentEventCount = events.size();
+      }
+      if (currentEventCount == previousEventCount)
+        break;
+      previousEventCount = currentEventCount;
+    }
     if (queryOccupancy || queryResources)
       resolveResources();
     std::lock_guard<std::mutex> lock(eventMutex);
