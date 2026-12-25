@@ -507,13 +507,11 @@ Continuous sampling can allow for more runtime optimizations, but it makes it mo
 
 Environment variables such as `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` are not supported on AMD GPUs. Once it's set, we cannot find a valid mapping between the device ID returned by RocTracer and the physical device ID. Instead, `ROCR_VISIBLE_DEVICES` is recommended to be used.
 
-The `amd` backend has the same limitation and it is not worked around by
-`ROCR_VISIBLE_DEVICES` either: rocprofiler-sdk's agent enumeration (used to
-map kernel/memcpy events to a HIP device ordinal) is unaffected by any of
-these masking variables, so under any of them the derived device ordinal no
-longer matches the one HIP itself exposes. With `resource_usage` or
-`theoretical_occupancy` enabled this currently surfaces as a hard
-`hipDeviceGetAttribute`/`hipSetDevice` failure at `profiler.finalize()` time,
-rather than the silent mismapping seen with the legacy RocTracer path. Avoid
-masking the visible device set when using the `amd` backend with those
-metrics until this is fixed.
+This limitation is specific to the legacy `roctracer` backend. The `amd`
+backend (rocprofiler-sdk) derives the reported device ordinal from the same
+`hipGetDevice()` call the launching thread itself made, not from
+rocprofiler-sdk's agent enumeration, so it is unaffected by masking:
+`HIP_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` are
+all supported, including with `resource_usage` and `theoretical_occupancy`
+enabled, and report the ordinal relative to the visible set (matching
+`torch.cuda.current_device()`), not the physical device ID.
