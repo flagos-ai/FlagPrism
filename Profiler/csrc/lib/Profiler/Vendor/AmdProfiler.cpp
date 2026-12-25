@@ -52,41 +52,6 @@ void checkHip(hipError_t status, const char *op) {
                              hipGetErrorString(status));
 }
 
-// rocprofiler_agent_id_t is an opaque handle, not a HIP device ordinal.
-// rocprofiler-sdk documents logical_node_type_id as the index among agents
-// of the same type (0 for the first GPU, 1 for the second, ...), matching
-// HIP's own device ordinal assignment; build the mapping once.
-class AgentDeviceMap : public Singleton<AgentDeviceMap> {
-public:
-  AgentDeviceMap() = default;
-  void build() {
-    std::call_once(built, [this]() {
-      rocprofiler_query_available_agents(
-          ROCPROFILER_AGENT_INFO_VERSION_0,
-          [](rocprofiler_agent_version_t, const void **agents,
-             size_t numAgents, void *data) {
-            auto &self = *static_cast<AgentDeviceMap *>(data);
-            for (size_t i = 0; i < numAgents; ++i) {
-              const auto *agent =
-                  static_cast<const rocprofiler_agent_v0_t *>(agents[i]);
-              if (agent->type == ROCPROFILER_AGENT_TYPE_GPU)
-                self.map[agent->id.handle] = agent->logical_node_type_id;
-            }
-            return ROCPROFILER_STATUS_SUCCESS;
-          },
-          sizeof(rocprofiler_agent_v0_t), this);
-    });
-  }
-  int toHipOrdinal(rocprofiler_agent_id_t id) {
-    auto it = map.find(id.handle);
-    return it == map.end() ? -1 : it->second;
-  }
-
-private:
-  std::once_flag built;
-  std::unordered_map<uint64_t, int> map;
-};
-
 // Launch/copy APIs that can produce a correlated buffer-tracing record
 // (kernel dispatch or memory copy/set). Engaging the heavier per-call
 // bookkeeping (session membership, hipGetDevice, Launch construction) only
@@ -168,6 +133,13 @@ public:
       if (it == launches.end() || !it->second.sessions.count(meta.sessionName))
         continue;
       const auto &launch = it->second;
+      // launch.device (from hipGetDevice() in hipApiCallback's ENTER phase)
+      // is the HIP-visible-relative ordinal for this process; every event
+      // here is keyed by the same correlation id, so it's authoritative
+      // regardless of whether the event came from the HIP_RUNTIME_API
+      // callback or a rocprofiler-sdk buffer record, and regardless of
+      // HIP/CUDA/ROCR_VISIBLE_DEVICES masking.
+      event.deviceId = launch.device;
       const bool kernel = !event.vendorMetrics.count("amd.activity_kind");
       VendorMetricAssociation association;
       association.state = VendorMetricState::Collected;
@@ -183,7 +155,6 @@ public:
             std::get<std::string>(event.vendorMetrics.at("amd.activity_kind"));
         if (kind == "host_api") {
           association.source = "amd_runtime_activity";
-          event.deviceId = launch.device;
         } else if (kind == "memory_copy") {
           // Pushed directly from the ROCPROFILER_BUFFER_TRACING_MEMORY_COPY
           // device record in bufferCallback(): bytes/copy_kind are already
@@ -404,7 +375,11 @@ private:
                        "hipModuleLaunchKernel-style launch, or graph replay)";
         continue;
       }
-      auto status = hipSetDevice(event.deviceId);
+      // launch.device (captured via hipGetDevice() in hipApiCallback's ENTER
+      // phase) is the HIP-visible-relative ordinal for this process; the
+      // rocprofiler-sdk agent id on `event` has no notion of
+      // HIP/CUDA/ROCR_VISIBLE_DEVICES masking and must not be used here.
+      auto status = hipSetDevice(launch.device);
       if (queryResources && status == hipSuccess) {
         for (const auto &[attr, name] :
              std::vector<std::pair<hipFunction_attribute, const char *>>{
@@ -424,7 +399,7 @@ private:
         int blocks = 0, maxThreads = 0;
         status = hipDeviceGetAttribute(
             &maxThreads, hipDeviceAttributeMaxThreadsPerMultiProcessor,
-            event.deviceId);
+            launch.device);
         if (status == hipSuccess)
           status = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
               &blocks, launch.function, launch.threads, launch.shared);
@@ -472,7 +447,6 @@ private:
       devices.clear();
       callbackError.clear();
     }
-    AgentDeviceMap::instance().build();
     checkRocprofiler(rocprofiler_start_context(context), "start context");
   }
   void doFlush() override {
@@ -650,8 +624,9 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
         event.correlationId = rec->correlation_id.internal;
         event.startTimeNs = rec->start_timestamp;
         event.endTimeNs = rec->end_timestamp;
-        event.deviceId =
-            AgentDeviceMap::instance().toHipOrdinal(rec->dispatch_info.agent_id);
+        // deviceId is filled in later from the matching Launch (see
+        // collect()): the rocprofiler-sdk agent id this record carries has
+        // no notion of HIP/CUDA/ROCR_VISIBLE_DEVICES masking.
         event.streamId = rec->dispatch_info.queue_id.handle;
         self.events.push_back(std::move(event));
       } else if (header->kind == ROCPROFILER_BUFFER_TRACING_MEMORY_COPY) {
@@ -666,14 +641,9 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
         event.correlationId = rec->correlation_id.internal;
         event.startTimeNs = rec->start_timestamp;
         event.endTimeNs = rec->end_timestamp;
-        // Prefer the destination agent (matches hipMemcpyKind convention of
-        // naming the copy by where data ends up); fall back to the source
-        // agent for device-to-host copies the destination (host) can't map.
-        int deviceId =
-            AgentDeviceMap::instance().toHipOrdinal(rec->dst_agent_id);
-        if (deviceId < 0)
-          deviceId = AgentDeviceMap::instance().toHipOrdinal(rec->src_agent_id);
-        event.deviceId = deviceId;
+        // deviceId is filled in later from the matching Launch (see
+        // collect()); dst_agent_id/src_agent_id have no notion of
+        // HIP/CUDA/ROCR_VISIBLE_DEVICES masking.
         // Marks this as a device-side memory activity record (distinct from
         // both "host_api" and the implicit kernel-dispatch default below) so
         // collect() keeps its authoritative bytes/direction instead of
