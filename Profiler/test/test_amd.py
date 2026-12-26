@@ -85,3 +85,41 @@ def test_amd_failed_hook_is_retryable(tmp_path, monkeypatch):
     session = api.start(str(tmp_path / "retry"), backend="amd")
     api.finalize(session)
     assert not api._active_sessions
+
+
+# FlagPrism: AmdAdapter::configureRuntimeProfiler() (AmdProfiler.cpp) rejects
+# a malformed runtime_events value and an out-of-range/malformed device_id
+# before any session state is touched; verify each is rejected cleanly and
+# that a subsequent, valid session still starts fine (mirrors
+# test_hcu_extended.py::test_invalid_configuration_is_retryable).
+@pytest.mark.parametrize(
+    "mode", ["runtime_events=invalid", "device_id=-1", "device_id=9999"])
+def test_amd_invalid_configuration_is_retryable(tmp_path, mode):
+    triton = pytest.importorskip("triton")
+    if ".amd." not in type(triton.runtime.driver.active).__module__:
+        pytest.skip("amd backend required")
+    from flagtree import profiler
+
+    with pytest.raises((RuntimeError, ValueError)):
+        profiler.start(str(tmp_path / "invalid"), backend="amd", mode=mode)
+    session = profiler.start(str(tmp_path / "retry"), backend="amd")
+    profiler.finalize(session)
+
+
+# FlagPrism: AmdAdapter::makePlan() throws "AMD metric unsupported: <name>"
+# when require_metrics=true and an unsupported metric is requested (the
+# different, "required-but-missing" branch from the hardware_counters
+# validation tests in test_amd_counters.py); mirrors
+# test_hcu_extended.py::test_required_unsupported_metric_rejected.
+def test_amd_required_unsupported_metric_rejected(tmp_path):
+    triton = pytest.importorskip("triton")
+    if ".amd." not in type(triton.runtime.driver.active).__module__:
+        pytest.skip("amd backend required")
+    from flagtree import profiler
+
+    with pytest.raises(RuntimeError, match="unsupported"):
+        profiler.start(
+            str(tmp_path / "required"), backend="amd",
+            mode="vendor_metrics=unsupported_counter:require_metrics=true")
+    session = profiler.start(str(tmp_path / "retry"), backend="amd")
+    profiler.finalize(session)
