@@ -677,6 +677,14 @@ void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
         // argument estimate captured in Launch.
         event.vendorMetrics["amd.activity_kind"] = std::string("memory_copy");
         event.vendorMetrics["amd.bytes"] = uint64_t(rec->bytes);
+        // GB/s from the device-side byte count and duration (1 byte/ns ==
+        // 1e9 bytes/s == 1 GB/s, so bytes/duration_ns needs no extra
+        // scaling factor). This is achieved bandwidth for this specific
+        // transfer, not a theoretical/peak figure -- matches how NVIDIA's
+        // memory_bandwidth_gb_s vendor metric is defined.
+        event.vendorMetrics["amd.bandwidth_gb_s"] =
+            double(rec->bytes) /
+            double(rec->end_timestamp - rec->start_timestamp);
         event.vendorMetrics["amd.copy_kind"] = [&] {
           switch (rec->operation) {
           case ROCPROFILER_MEMORY_COPY_HOST_TO_DEVICE:

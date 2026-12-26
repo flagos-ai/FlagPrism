@@ -199,10 +199,14 @@ counters collected in separate runs, see [counter replay](#collect-hardware-coun
 - **`amd`**: Native ROCm backend for Radeon/Instinct GPUs (W7900, R9700,
   MI308X), built on rocprofiler-sdk rather than ROCtracer. Captures kernel
   launch/resource metrics, theoretical occupancy, device-side memcpy/memset
-  timing, and per-dispatch hardware counters (`hardware_counters`, selected
-  via the `amd_hardware_counters` adapter option, a comma-separated list of
-  rocprofiler-sdk counter names such as `SQ_WAVES,GRBM_GUI_ACTIVE`). Debugger
-  L1/L2 are supported through FlagTree's HIP launcher.
+  timing (with an achieved `amd.bandwidth_gb_s` derived from the device-side
+  byte count and duration), and per-dispatch hardware counters
+  (`hardware_counters`, selected via the `amd_hardware_counters` adapter
+  option, a comma-separated list of rocprofiler-sdk counter names such as
+  `SQ_WAVES,GRBM_GUI_ACTIVE`; some counters are populated only on CDNA
+  architectures and report 0 on RDNA via rocprofiler-sdk's
+  dispatch_counting_service). Debugger L1/L2 are supported through
+  FlagTree's HIP launcher.
 - **`instrumentation`**: Available on both NVIDIA and AMD GPUs, this backend enables collection of custom metrics and advanced instrumentation.
 - **`cann`**: Uses the Ascend vendor adapter and CANN runtime/import path.
 - **`mthreads`**: Uses the native MUPTI callback/activity interface. The
