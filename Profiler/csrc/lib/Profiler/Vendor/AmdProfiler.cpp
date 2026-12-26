@@ -435,6 +435,21 @@ private:
 
   void doStart() override {
     if (!ready) {
+      // Registration only happens the first time this process touches
+      // HIP/HSA (rocprofiler-sdk's auto-discovery fires `amdToolInit()` via
+      // librocprofiler-register on that first touch). Most real scripts
+      // already touch HIP (e.g. `import torch`) before calling `start()`, so
+      // `ready` is normally true by now. But callers that call `start()`
+      // first and only touch HIP afterwards (e.g. the CLI, which starts the
+      // session before exec'ing the target script) would otherwise latch
+      // `attachFailed` forever: nothing has touched HIP yet, so registration
+      // never gets a chance to fire. Force a harmless, side-effect-free HIP
+      // call here so registration runs now, while our native module is
+      // already loaded and able to answer `rocprofiler_configure()`.
+      int count = 0;
+      (void)hipGetDeviceCount(&count);
+    }
+    if (!ready) {
       attachFailed = true;
       return;
     }
