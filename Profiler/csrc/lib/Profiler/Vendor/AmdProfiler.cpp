@@ -112,97 +112,32 @@ public:
     ready = true;
   }
 
-  // Called from AmdAdapter::configureRuntimeProfiler() when "instruction"
-  // is (or isn't) requested for this session. PC sampling needs its own
-  // rocprofiler_context: rocprofiler-sdk documents PC sampling and counter
-  // collection (dispatch_counting_service, always configured on the main
-  // `context`) as unable to share one context. It's set up lazily here --
-  // not in amdToolInit(), which runs unconditionally for every `amd`
-  // session including on RDNA hardware, where no agent supports PC
-  // sampling at all (confirmed via `rocprofv3 --list-avail`: MI300/CDNA3
-  // only) -- and only on the first request, since rocprofiler-sdk
-  // guarantees a configured agent's PC sampling setup stays valid for the
-  // tool's lifetime.
-  void configurePcSampling(bool enabled) {
-    std::lock_guard<std::mutex> lock(pcSamplingMutex);
-    pcSamplingEnabled = enabled;
-    if (!enabled || pcSamplingContextReady)
-      return;
-    pcSamplingContextReady = true;
-    checkRocprofiler(rocprofiler_create_context(&pcSamplingContext),
-                     "create pc sampling context");
-    checkRocprofiler(
-        rocprofiler_create_buffer(
-            pcSamplingContext, 8 * 1024 * 1024, 2048,
-            ROCPROFILER_BUFFER_POLICY_LOSSLESS,
-            &AmdProfiler::pcSamplingBufferCallback, nullptr, &pcSamplingBuffer),
-        "create pc sampling buffer");
-    std::vector<rocprofiler_agent_id_t> agents;
-    rocprofiler_query_available_agents(
-        ROCPROFILER_AGENT_INFO_VERSION_0,
-        [](rocprofiler_agent_version_t, const void **agentsArr,
-           size_t numAgents, void *data) {
-          auto *out = static_cast<std::vector<rocprofiler_agent_id_t> *>(data);
-          for (size_t i = 0; i < numAgents; ++i) {
-            const auto *agent =
-                static_cast<const rocprofiler_agent_v0_t *>(agentsArr[i]);
-            if (agent->type == ROCPROFILER_AGENT_TYPE_GPU)
-              out->push_back(agent->id);
-          }
-          return ROCPROFILER_STATUS_SUCCESS;
-        },
-        sizeof(rocprofiler_agent_v0_t), &agents);
-    size_t configuredAgents = 0;
-    for (auto agentId : agents) {
-      struct ConfigPick {
-        bool found = false;
-        rocprofiler_pc_sampling_method_t method =
-            ROCPROFILER_PC_SAMPLING_METHOD_NONE;
-        rocprofiler_pc_sampling_unit_t unit = ROCPROFILER_PC_SAMPLING_UNIT_NONE;
-        uint64_t interval = 0;
-      } pick;
-      rocprofiler_query_pc_sampling_agent_configurations(
-          agentId,
-          [](const rocprofiler_pc_sampling_configuration_t *configs,
-             size_t numConfigs, void *data) {
-            auto *out = static_cast<ConfigPick *>(data);
-            for (size_t i = 0; i < numConfigs; ++i) {
-              // Prefer STOCHASTIC: it carries instruction-type and
-              // not-issued-reason buckets, matching NVIDIA's PC-sampling
-              // stall-reason parity; HOST_TRAP is only a flat sample count.
-              if (configs[i].method == ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC) {
-                out->found = true;
-                out->method = configs[i].method;
-                out->unit = configs[i].unit;
-                out->interval = configs[i].min_interval;
-                break;
-              }
-              if (!out->found) {
-                out->found = true;
-                out->method = configs[i].method;
-                out->unit = configs[i].unit;
-                out->interval = configs[i].min_interval;
-              }
-            }
-            return ROCPROFILER_STATUS_SUCCESS;
-          },
-          &pick);
-      if (!pick.found)
-        continue;
-      if (rocprofiler_configure_pc_sampling_service(
-              pcSamplingContext, agentId, pick.method, pick.unit,
-              pick.interval, pcSamplingBuffer, 0) == ROCPROFILER_STATUS_SUCCESS)
-        ++configuredAgents;
-    }
-    if (configuredAgents == 0) {
+  // Called once, from amdToolInit(), after it has attempted to configure PC
+  // sampling on every available GPU agent (see amdToolInit() for why that
+  // attempt -- like the context/buffer creation it depends on -- must
+  // happen there and cannot be deferred: rocprofiler_create_context()
+  // returns ROCPROFILER_STATUS_ERROR_CONFIGURATION_LOCKED (confirmed
+  // empirically) when called outside the tool's init/configure window).
+  // `anyAgentConfigured` is false on RDNA hosts (W7900/R9700), where no
+  // agent accepts any PC sampling configuration at all.
+  void registerPcSampling(rocprofiler_context_id_t ctx,
+                          rocprofiler_buffer_id_t buf, bool anyAgentConfigured) {
+    pcSamplingContext = ctx;
+    pcSamplingBuffer = buf;
+    pcSamplingActive = anyAgentConfigured;
+    if (!anyAgentConfigured)
       pcSamplingUnavailableReason =
           "AMD PC sampling unavailable on this host: rocprofiler-sdk only "
           "supports it on CDNA/MI300-series GPUs (confirmed via "
           "rocprofv3 --list-avail), not RDNA (e.g. W7900/R9700)";
-    } else {
-      pcSamplingActive = true;
-    }
   }
+
+  // Called from AmdAdapter::configureRuntimeProfiler() when "instruction"
+  // is (or isn't) requested for this session; just gates
+  // pcSamplingBufferCallback() and doStart()/doStop(), since the actual
+  // rocprofiler-sdk setup already happened (or didn't, on RDNA) once in
+  // amdToolInit() -- see registerPcSampling().
+  void configurePcSampling(bool enabled) { pcSamplingEnabled = enabled; }
 
   VendorProfileArtifact collect(const SessionProfileMetadata &meta,
                                 const VendorProfilePlan &plan) {
@@ -341,11 +276,10 @@ public:
     }
     if (std::find(result.enabledMetrics.begin(), result.enabledMetrics.end(),
                   "instruction") != result.enabledMetrics.end()) {
-      std::string unavailableReason;
-      {
-        std::lock_guard<std::mutex> lock(pcSamplingMutex);
-        unavailableReason = pcSamplingUnavailableReason;
-      }
+      // pcSamplingUnavailableReason is set once in registerPcSampling(),
+      // during the tool-init window, before any session (and thus any
+      // collect() call) can exist -- safe to read without a lock.
+      const std::string &unavailableReason = pcSamplingUnavailableReason;
       bool anySample = false;
       for (const auto &a : result.associations)
         if (a.source == "amd_activity" &&
@@ -484,22 +418,23 @@ private:
   std::unordered_map<uint64_t, std::string> counterIdToName;
   std::atomic<bool> hardwareCountersEnabled{false};
 
-  // PC sampling ("instruction" vendor metric), CDNA/MI300-only (see
-  // configurePcSampling()). Separate context/buffer from the main
-  // context: rocprofiler-sdk documents PC sampling and counter collection
-  // as unable to share one context.
-  std::mutex pcSamplingMutex;
+  // PC sampling ("instruction" vendor metric), CDNA/MI300-only. Separate
+  // context/buffer from the main context: rocprofiler-sdk documents PC
+  // sampling and counter collection as unable to share one context.
+  // Context/buffer creation and per-agent configuration happen once, in
+  // amdToolInit() (see registerPcSampling()); pcSamplingActive and
+  // pcSamplingUnavailableReason are write-once during that same call,
+  // before any session can exist, so they need no lock thereafter.
   rocprofiler_context_id_t pcSamplingContext{0};
   rocprofiler_buffer_id_t pcSamplingBuffer{0};
-  bool pcSamplingContextReady = false;
   bool pcSamplingActive = false;
   std::atomic<bool> pcSamplingEnabled{false};
   std::string pcSamplingUnavailableReason;
   // correlation_id.internal -> {bucket name -> sample count}, where bucket
   // is an instruction-type or not-issued-reason name for STOCHASTIC
   // sampling, or a flat "sample" count for HOST_TRAP. Guarded by
-  // eventMutex (like events/launches), not pcSamplingMutex, since this is
-  // collected data written from the buffer callback, not config state.
+  // eventMutex (like events/launches), since this is collected data
+  // written from the buffer callback, not config state.
   std::unordered_map<uint64_t, std::map<std::string, uint64_t>> pcSamples;
 
   void startOp(const Scope &scope) override {
@@ -604,7 +539,7 @@ private:
       callbackError.clear();
     }
     checkRocprofiler(rocprofiler_start_context(context), "start context");
-    if (pcSamplingActive)
+    if (pcSamplingActive && pcSamplingEnabled)
       checkRocprofiler(rocprofiler_start_context(pcSamplingContext),
                        "start pc sampling context");
   }
@@ -658,7 +593,7 @@ private:
         break;
       previousEventCount = currentEventCount;
     }
-    if (pcSamplingActive)
+    if (pcSamplingActive && pcSamplingEnabled)
       checkRocprofiler(rocprofiler_flush_buffer(pcSamplingBuffer),
                        "flush pc sampling buffer");
     if (queryOccupancy || queryResources)
@@ -672,7 +607,7 @@ private:
       return;
     CollectorGuard guard;
     checkRocprofiler(rocprofiler_stop_context(context), "stop context");
-    if (pcSamplingActive)
+    if (pcSamplingActive && pcSamplingEnabled)
       checkRocprofiler(rocprofiler_stop_context(pcSamplingContext),
                        "stop pc sampling context");
   }
@@ -1140,6 +1075,87 @@ int amdToolInit(rocprofiler_client_finalize_t, void *) {
   // Leave the context stopped: proton::AmdProfiler::doStart()/doStop()
   // start/stop it in step with profiler.start()/finalize() sessions.
   profiler.registerRocprofiler(ctx, buf);
+
+  // PC sampling ("instruction" vendor metric) needs its own context:
+  // rocprofiler-sdk documents it and counter collection (configured above
+  // on `ctx`) as unable to share one. Attempted unconditionally here, like
+  // the services above, regardless of whether any session will ever
+  // request "instruction" -- gated at runtime by
+  // AmdProfiler::pcSamplingEnabled, same pattern as hardwareCountersEnabled.
+  // Must happen here, not lazily later: rocprofiler_create_context()
+  // returns ROCPROFILER_STATUS_ERROR_CONFIGURATION_LOCKED (confirmed
+  // empirically) once called outside this tool-init window.
+  rocprofiler_context_id_t pcCtx{0};
+  checkRocprofiler(rocprofiler_create_context(&pcCtx),
+                   "create pc sampling context");
+  rocprofiler_buffer_id_t pcBuf{0};
+  checkRocprofiler(
+      rocprofiler_create_buffer(pcCtx, 8 * 1024 * 1024, 2048,
+                                ROCPROFILER_BUFFER_POLICY_LOSSLESS,
+                                &proton::AmdProfiler::pcSamplingBufferCallback,
+                                nullptr, &pcBuf),
+      "create pc sampling buffer");
+  std::vector<rocprofiler_agent_id_t> agents;
+  rocprofiler_query_available_agents(
+      ROCPROFILER_AGENT_INFO_VERSION_0,
+      [](rocprofiler_agent_version_t, const void **agentsArr, size_t numAgents,
+         void *data) {
+        auto *out = static_cast<std::vector<rocprofiler_agent_id_t> *>(data);
+        for (size_t i = 0; i < numAgents; ++i) {
+          const auto *agent =
+              static_cast<const rocprofiler_agent_v0_t *>(agentsArr[i]);
+          if (agent->type == ROCPROFILER_AGENT_TYPE_GPU)
+            out->push_back(agent->id);
+        }
+        return ROCPROFILER_STATUS_SUCCESS;
+      },
+      sizeof(rocprofiler_agent_v0_t), &agents);
+  size_t configuredAgents = 0;
+  for (auto agentId : agents) {
+    struct ConfigPick {
+      bool found = false;
+      rocprofiler_pc_sampling_method_t method =
+          ROCPROFILER_PC_SAMPLING_METHOD_NONE;
+      rocprofiler_pc_sampling_unit_t unit = ROCPROFILER_PC_SAMPLING_UNIT_NONE;
+      uint64_t interval = 0;
+    } pick;
+    // A per-agent query/configure failure here (expected on RDNA, which
+    // exposes no PC sampling configuration at all) must not abort
+    // configuring the remaining agents or the rest of tool init.
+    rocprofiler_query_pc_sampling_agent_configurations(
+        agentId,
+        [](const rocprofiler_pc_sampling_configuration_t *configs,
+           size_t numConfigs, void *data) {
+          auto *out = static_cast<ConfigPick *>(data);
+          for (size_t i = 0; i < numConfigs; ++i) {
+            // Prefer STOCHASTIC: it carries instruction-type and
+            // not-issued-reason buckets, matching NVIDIA's PC-sampling
+            // stall-reason parity; HOST_TRAP is only a flat sample count.
+            if (configs[i].method == ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC) {
+              out->found = true;
+              out->method = configs[i].method;
+              out->unit = configs[i].unit;
+              out->interval = configs[i].min_interval;
+              break;
+            }
+            if (!out->found) {
+              out->found = true;
+              out->method = configs[i].method;
+              out->unit = configs[i].unit;
+              out->interval = configs[i].min_interval;
+            }
+          }
+          return ROCPROFILER_STATUS_SUCCESS;
+        },
+        &pick);
+    if (!pick.found)
+      continue;
+    if (rocprofiler_configure_pc_sampling_service(
+            pcCtx, agentId, pick.method, pick.unit, pick.interval, pcBuf,
+            0) == ROCPROFILER_STATUS_SUCCESS)
+      ++configuredAgents;
+  }
+  profiler.registerPcSampling(pcCtx, pcBuf, configuredAgents > 0);
   return 0;
 }
 
