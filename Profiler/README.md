@@ -205,8 +205,17 @@ counters collected in separate runs, see [counter replay](#collect-hardware-coun
   option, a comma-separated list of rocprofiler-sdk counter names such as
   `SQ_WAVES,GRBM_GUI_ACTIVE`; some counters are populated only on CDNA
   architectures and report 0 on RDNA via rocprofiler-sdk's
-  dispatch_counting_service). Debugger L1/L2 are supported through
-  FlagTree's HIP launcher.
+  dispatch_counting_service). The `instruction` metric reuses rocprofiler-sdk's
+  PC sampling service (preferring the STOCHASTIC method for instruction-type
+  and stall-reason buckets, exported as `amd.pcsample.<bucket>`, falling back
+  to HOST_TRAP's flat sample count where that's all a GPU supports) and is
+  **CDNA/MI300-series only**: rocprofiler-sdk does not expose any PC sampling
+  configuration on RDNA (confirmed via `rocprofv3 --list-avail` on W7900 and
+  R9700), where requesting it degrades cleanly instead of collecting
+  anything. `hardware_counters` and `instruction` cannot be requested
+  together (rocprofiler-sdk documents PC sampling and counter collection as
+  unable to share a context); `hardware_counters` takes precedence. Debugger
+  L1/L2 are supported through FlagTree's HIP launcher.
 - **`instrumentation`**: Available on both NVIDIA and AMD GPUs, this backend enables collection of custom metrics and advanced instrumentation.
 - **`cann`**: Uses the Ascend vendor adapter and CANN runtime/import path.
 - **`mthreads`**: Uses the native MUPTI callback/activity interface. The

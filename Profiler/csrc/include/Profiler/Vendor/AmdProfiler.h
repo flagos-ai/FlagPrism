@@ -22,7 +22,7 @@ public:
   DeviceType getDeviceType() const override { return DeviceType::HIP; }
   std::vector<std::string> getSupportedVendorMetrics() const override {
     return {"launch_stats", "resource_usage", "kernel_duration",
-            "theoretical_occupancy", "hardware_counters"};
+            "theoretical_occupancy", "hardware_counters", "instruction"};
   }
   VendorProfilePlan makePlan(const VendorProfileOptions &) const override;
   Profiler *getRuntimeProfiler() const override;
