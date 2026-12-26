@@ -41,6 +41,7 @@ def _set_runtime_device(backend, device):
         'roctracer': (None, 'cuda'),
         'hcu': (None, 'cuda'),
         'hygon': (None, 'cuda'),
+        'amd': (None, 'cuda'),
     }
     if backend not in runtimes:
         raise ValueError(
@@ -84,6 +85,10 @@ def parse_arguments():
             "roctracer",
             "hcu",
             "hygon",
+            # FlagPrism: native ROCm (rocprofiler-sdk) backend for
+            # Radeon/Instinct GPUs (W7900, R9700, MI308X), distinct from the
+            # DTK-flavored `hcu`/legacy `roctracer`.
+            "amd",
             "instrumentation",
             "cann",
             # FlagPrism：MetaX profiler aliases.

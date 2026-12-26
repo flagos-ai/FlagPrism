@@ -1460,8 +1460,17 @@ def _select_backend() -> str:
         return "metax"
     # FlagPrism end
     elif backend == "hip":
+        # FlagPrism: route automatic HIP sessions through the native
+        # rocprofiler-sdk `amd` vendor adapter on Radeon/Instinct hardware
+        # (triton.backends.amd.driver); `hcu` remains DTK-flavored Hygon,
+        # and `roctracer` is the legacy fallback for anything else still
+        # relying on it.
         driver_module = type(triton.runtime.driver.active).__module__
-        return "hcu" if ".hcu." in driver_module else "roctracer"
+        if ".hcu." in driver_module:
+            return "hcu"
+        if ".amd." in driver_module:
+            return "amd"
+        return "roctracer"
     elif backend in {"ascend", "npu"}:
         return "cann"
     elif backend in {"tianshu", "corex", "iluvatar"}:
