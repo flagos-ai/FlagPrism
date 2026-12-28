@@ -90,7 +90,9 @@ class FlagPrismBuildConfig:
         # CMakeLists which backend is active, so it defaults to requiring
         # CUDA/CUPTI and fails with "CUPTI include directory not defined".
         backend = (os.getenv("FLAGPRISM_BACKEND", "").strip()
-                  or os.getenv("FLAGTREE_BACKEND", "").strip())
+                   or os.getenv("FLAGTREE_BACKEND", "").strip())
+        if backend.lower() in ("iluvatar", "corex"):
+            backend = "tianshu"
         if backend:
             args.append("-DFLAGPRISM_BACKEND=" + backend)
         if self.enabled:

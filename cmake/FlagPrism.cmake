@@ -59,6 +59,9 @@ string(TOLOWER "${FLAGPRISM_BACKEND}" FLAGPRISM_BACKEND)
 # invocations, while keeping NVIDIA as the canonical backend name internally.
 if(FLAGPRISM_BACKEND STREQUAL "cuda")
   set(FLAGPRISM_BACKEND "nvidia")
+elseif(FLAGPRISM_BACKEND STREQUAL "iluvatar" OR
+       FLAGPRISM_BACKEND STREQUAL "corex")
+  set(FLAGPRISM_BACKEND "tianshu")
 endif()
 # FlagPrism：expose MetaX in CMake configuration tools.
 set_property(CACHE FLAGPRISM_BACKEND PROPERTY STRINGS ${_flagprism_supported_backends})
