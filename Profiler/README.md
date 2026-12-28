@@ -83,7 +83,8 @@ This installs `flagtree.profiler` and `flagtree.debugger` in the FlagTree
 wheel. For Moore Threads, set both backend variables to `mthreads`. With
 a FlagTree build configured for AMD or Tianshu, select `FLAGPRISM_BACKEND=amd`
 or `FLAGPRISM_BACKEND=tianshu`, respectively. The AMD build requires ROCm
-and includes ROCtracer and the Detail recorder.
+and includes rocprofiler-sdk (kernel/memcpy device timing and hardware
+counters) and the Detail recorder.
 
 For NVIDIA and MetaX Detail, the FlagTree compiler must expose the optimized
 LLVM hook and the launcher must validate the profiling buffer before
@@ -195,6 +196,17 @@ counters collected in separate runs, see [counter replay](#collect-hardware-coun
   `--rocprof` separately captures per-dispatch hardware counters in one process
   run. See [HCU setup, limits and validation](../docs/hcu.md).
 - **`roctracer`**: Collects AMD kernel activity through ROCtracer. Detail uses a separate LLVM recorder on AMD.
+- **`amd`**: Native ROCm backend for Radeon/Instinct GPUs (W7900, R9700,
+  MI308X), built on rocprofiler-sdk rather than ROCtracer. Captures kernel
+  launch/resource metrics, theoretical occupancy, device-side memcpy/memset
+  timing (with an achieved `amd.bandwidth_gb_s` derived from the device-side
+  byte count and duration), and per-dispatch hardware counters
+  (`hardware_counters`, selected via the `amd_hardware_counters` adapter
+  option, a comma-separated list of rocprofiler-sdk counter names such as
+  `SQ_WAVES,GRBM_GUI_ACTIVE`; some counters are populated only on CDNA
+  architectures and report 0 on RDNA via rocprofiler-sdk's
+  dispatch_counting_service). Debugger L1/L2 are supported through
+  FlagTree's HIP launcher.
 - **`instrumentation`**: Available on both NVIDIA and AMD GPUs, this backend enables collection of custom metrics and advanced instrumentation.
 - **`cann`**: Uses the Ascend vendor adapter and CANN runtime/import path.
 - **`mthreads`**: Uses the native MUPTI callback/activity interface. The
@@ -498,3 +510,12 @@ Continuous sampling can allow for more runtime optimizations, but it makes it mo
 - Visible devices on AMD GPUs
 
 Environment variables such as `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` are not supported on AMD GPUs. Once it's set, we cannot find a valid mapping between the device ID returned by RocTracer and the physical device ID. Instead, `ROCR_VISIBLE_DEVICES` is recommended to be used.
+
+This limitation is specific to the legacy `roctracer` backend. The `amd`
+backend (rocprofiler-sdk) derives the reported device ordinal from the same
+`hipGetDevice()` call the launching thread itself made, not from
+rocprofiler-sdk's agent enumeration, so it is unaffected by masking:
+`HIP_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` are
+all supported, including with `resource_usage` and `theoretical_occupancy`
+enabled, and report the ordinal relative to the visible set (matching
+`torch.cuda.current_device()`), not the physical device ID.

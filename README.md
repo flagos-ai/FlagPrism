@@ -48,7 +48,7 @@ These collection paths require a compatible compiler and SDK. Profiler Detail le
 | [MetaX](docs/metax.md) | MCPTI | 1 / 2 | L1 / L2 |
 | [Iluvatar](Profiler/docs/tianshu.md) | Triton IR / CoreX | 1 / 2 | L1 / L2 |
 | [Enflame GCU300](docs/enflame.md) | TOPSPTI | 1 / 2 | L1 / L2 |
-| AMD MI300X | ROCtracer | 1 / 2 | Compile preflight only |
+| AMD (W7900 / R9700 / MI308X) | rocprofiler-sdk | 1 / 2 | L1 / L2 |
 
 ## Build from source
 

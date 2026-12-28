@@ -81,7 +81,18 @@ class FlagPrismBuildConfig:
         args = [
             "-DTRITON_BUILD_FLAGPRISM=" + ("ON" if self.enabled else "OFF"),
         ]
-        backend = os.getenv("FLAGPRISM_BACKEND", "").strip()
+        # FLAGPRISM_BACKEND lets a caller route the CMake-side backend
+        # selection independently of FLAGTREE_BACKEND (e.g. the NVIDIA-only
+        # FLAGPRISM_SOURCE_DIR override path in setup.py), but every ordinary
+        # build sets only FLAGTREE_BACKEND; fall back to it so callers don't
+        # have to know about a second, near-identical variable. Without this,
+        # a plain `FLAGTREE_BACKEND=amd` build never tells the Profiler
+        # CMakeLists which backend is active, so it defaults to requiring
+        # CUDA/CUPTI and fails with "CUPTI include directory not defined".
+        backend = (os.getenv("FLAGPRISM_BACKEND", "").strip()
+                   or os.getenv("FLAGTREE_BACKEND", "").strip())
+        if backend.lower() in ("iluvatar", "corex"):
+            backend = "tianshu"
         if backend:
             args.append("-DFLAGPRISM_BACKEND=" + backend)
         if self.enabled:

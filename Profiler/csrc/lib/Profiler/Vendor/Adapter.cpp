@@ -1,6 +1,9 @@
 #ifdef FLAGPRISM_BACKEND_HCU
 #include "Profiler/Vendor/HcuProfiler.h"
 #endif
+#ifdef FLAGPRISM_BACKEND_AMD
+#include "Profiler/Vendor/AmdProfiler.h"
+#endif
 #ifdef FLAGPRISM_BACKEND_ENFLAME
 #include "Profiler/Vendor/EnflameProfiler.h"
 #endif
@@ -32,6 +35,13 @@ const VendorAdapter *VendorAdapterRegistry::find(const std::string &name) {
 #ifdef FLAGPRISM_BACKEND_HCU
   if (lower == "hcu" || lower == "hygon")
     return &HcuAdapter::instance();
+#endif
+#ifdef FLAGPRISM_BACKEND_AMD
+  // FlagPrism: keep this distinct from the legacy "roctracer" profiler name
+  // (handled outside VendorAdapterRegistry) so existing callers of that path
+  // are unaffected.
+  if (lower == "amd")
+    return &AmdAdapter::instance();
 #endif
   // FlagPrism：accept Triton and vendor spellings.
 #if defined(FLAGPRISM_BACKEND_METAX) || defined(FLAGPRISM_HAS_METAX)
@@ -73,6 +83,9 @@ std::vector<std::string> VendorAdapterRegistry::names() {
   std::vector<std::string> result;
 #ifdef FLAGPRISM_BACKEND_HCU
   result.push_back("hcu");
+#endif
+#ifdef FLAGPRISM_BACKEND_AMD
+  result.push_back("amd");
 #endif
   // FlagPrism：publish the compiled vendor.
 #if defined(FLAGPRISM_BACKEND_METAX) || defined(FLAGPRISM_HAS_METAX)

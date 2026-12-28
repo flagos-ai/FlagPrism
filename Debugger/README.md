@@ -442,7 +442,7 @@ L1 导出设备采集的数值摘要，L2 还可回读受支持的完整张量�
 | [沐曦 MACA](../docs/metax.md) | 通过 MACA 在启动流上回读 L1 摘要和 L2 张量或地址。 |
 | [燧原 GCU300](../docs/enflame.md) | 通过 GCU 启动器和 TOPS 回读 L1 与 L2。 |
 | 摩尔线程 MUSA、天数 CoreX | 各自的设备传输接口支持 L1 摘要和 L2 完整值，受支持的指针形态可导出地址。 |
-| AMD MI300X | L1、L2 通过编译预检。当前 HIP 启动器没有接入 Debugger 控制指针，设备值回读尚未验证。 |
+| AMD（W7900 / R9700 / MI308X） | 通过 HIP 启动器回读 L1 摘要和 L2 张量或地址。 |
 
 要分析源码对应的执行时间，请使用 [Profiler Detail](../Profiler/README.md#capture-and-read-a-kernel-timeline)。
 

@@ -1,5 +1,11 @@
 set(MLIR_BINARY_DIR ${CMAKE_BINARY_DIR})
 set(FLAGTREE_DEBUGGER_INCLUDE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+# add_mlir_doc() below builds its own tablegen invocation from the directory's
+# INCLUDE_DIRECTORIES property rather than the explicit -I passed to the
+# mlir_tablegen() calls, so FlagTreeDebugOps.td's
+# include "Debugger/IR/FlagTreeDebugDialect.td" (resolved against this root)
+# otherwise fails only for the doc target.
+include_directories("${FLAGTREE_DEBUGGER_INCLUDE_ROOT}")
 
 set(LLVM_TARGET_DEFINITIONS FlagTreeDebugOps.td)
 mlir_tablegen(Ops.h.inc -gen-op-decls
