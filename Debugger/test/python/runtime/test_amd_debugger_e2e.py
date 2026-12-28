@@ -39,7 +39,10 @@ def test_amd_level2_value_and_address_contents(tmp_path):
 
     x = torch.arange(-8, 8, device="cuda", dtype=torch.float32) + 0.25
     y = torch.empty_like(x)
-    debugger.activate(level=2, addr_level=2, timeline=False, output_dir=tmp_path)
+    debugger.activate(level=2,
+                      addr_level=2,
+                      timeline=False,
+                      output_dir=tmp_path)
     capture_copy[(1, )](x, y, num_warps=1)
     torch.cuda.synchronize()
     runs = debugger.take_exported_runs()

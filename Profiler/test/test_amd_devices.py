@@ -60,8 +60,12 @@ def test_multidevice_attribution_no_cross_contamination(tmp_path):
 
     path = tmp_path / "multidevice"
     session = profiler.start(
-        str(path), backend="amd", hook="triton",
-        mode="runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true")
+        str(path),
+        backend="amd",
+        hook="triton",
+        mode=
+        "runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true"
+    )
     try:
         # Interleave launches across devices (round-robin, not sequential
         # per-device blocks) to stress correlation-id/device-id attribution
@@ -113,8 +117,12 @@ def test_threaded_multidevice_session(tmp_path, repeat):
     path = tmp_path / "threaded"
     torch.cuda.set_device(devices[1])
     session = profiler.start(
-        str(path), backend="amd", hook="triton",
-        mode="runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true")
+        str(path),
+        backend="amd",
+        hook="triton",
+        mode=
+        "runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true"
+    )
 
     def launch(dev):
         torch.cuda.set_device(dev)
@@ -141,5 +149,5 @@ def test_threaded_multidevice_session(tmp_path, repeat):
     assert {a["runtime_event"]["device_id"] for a in kernels} == set(devices)
     for dev in devices:
         assert sum(a["runtime_event"]["device_id"] == dev
-                  for a in kernels) == 200
+                   for a in kernels) == 200
         torch.testing.assert_close(tensors[dev][1], tensors[dev][0] * 2)

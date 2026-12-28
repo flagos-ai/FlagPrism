@@ -41,8 +41,12 @@ def test_memcpy_device_timing_and_bandwidth(tmp_path):
 
     path = tmp_path / "memcpy"
     session = profiler.start(
-        str(path), backend="amd", hook="triton",
-        mode="runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true")
+        str(path),
+        backend="amd",
+        hook="triton",
+        mode=
+        "runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true"
+    )
     try:
         for _ in range(3):
             x.copy_(host_src, non_blocking=True)  # H2D
@@ -55,14 +59,16 @@ def test_memcpy_device_timing_and_bandwidth(tmp_path):
     document = json.loads(path.with_suffix(".vendor.json").read_text())
     assert not document["degrade_reasons"]
     copies = [
-        a for a in document["associations"] if a["source"] == "amd_memory_activity"
+        a for a in document["associations"]
+        if a["source"] == "amd_memory_activity"
     ]
     expected_bytes = n * 4  # float32
     by_direction = {"host_to_device": 0, "device_to_host": 0}
     for a in copies:
         metrics = a["metrics"]
         assert metrics["amd.bytes"] == expected_bytes
-        assert metrics["amd.byte_count_source"] == "rocprofiler_sdk_device_record"
+        assert metrics[
+            "amd.byte_count_source"] == "rocprofiler_sdk_device_record"
         direction = metrics["amd.copy_kind"]
         by_direction[direction] = by_direction.get(direction, 0) + 1
         # A real, device-measured transfer: bandwidth must be positive and
@@ -71,7 +77,8 @@ def test_memcpy_device_timing_and_bandwidth(tmp_path):
         # asserting a specific peak bandwidth number).
         bandwidth = metrics["amd.bandwidth_gb_s"]
         assert 0 < bandwidth < 2000, bandwidth
-        duration_ns = a["runtime_event"]["end_time_ns"] - a["runtime_event"]["start_time_ns"]
+        duration_ns = a["runtime_event"]["end_time_ns"] - a["runtime_event"][
+            "start_time_ns"]
         assert duration_ns > 0
         expected_bandwidth = expected_bytes / duration_ns
         assert bandwidth == pytest.approx(expected_bandwidth, rel=1e-6)

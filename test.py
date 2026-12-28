@@ -382,8 +382,13 @@ def worker(args):
         base = args.result.parent / "profile"
         capture_options = None
         if stage == "profiler":
-            is_hcu = ".hcu." in type(triton.runtime.driver.active).__module__
-            hip_profiler = "hcu" if is_hcu else "roctracer"
+            driver_module = type(triton.runtime.driver.active).__module__
+            if ".hcu." in driver_module:
+                hip_profiler = "hcu"
+            elif ".amd." in driver_module:
+                hip_profiler = "amd"
+            else:
+                hip_profiler = "roctracer"
             backend = args.profiler_backend or {
                 "cuda": "cupti",
                 "hip": hip_profiler,

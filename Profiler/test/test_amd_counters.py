@@ -48,7 +48,9 @@ def test_real_hardware_counter_workload_scaling(tmp_path):
         torch.cuda.synchronize()
         path = tmp_path / f"scaling_{iters}"
         session = profiler.start(
-            str(path), backend="amd", hook="triton",
+            str(path),
+            backend="amd",
+            hook="triton",
             mode=("runtime_base:vendor_metrics=launch_stats,kernel_duration,"
                   "hardware_counters:runtime_events=true"
                   ":amd_hardware_counters=SQ_WAVES,SQ_INSTS_VALU"))
@@ -59,7 +61,8 @@ def test_real_hardware_counter_workload_scaling(tmp_path):
             profiler.finalize(session)
         document = json.loads(path.with_suffix(".vendor.json").read_text())
         kernels = [
-            a for a in document["associations"] if a["source"] == "amd_activity"
+            a for a in document["associations"]
+            if a["source"] == "amd_activity"
         ]
         assert len(kernels) == 1
         metrics = kernels[0]["metrics"]
@@ -83,7 +86,7 @@ def test_real_hardware_counter_workload_scaling(tmp_path):
         # check below (it's workload-independent by design), so skip rather
         # than assert something this architecture cannot support.
         pytest.skip("SQ_INSTS_VALU reports 0 via rocprofiler-sdk on this GPU "
-                   "architecture; cannot validate counter-scaling here")
+                    "architecture; cannot validate counter-scaling here")
     for iters in (10000, 20000):
         waves, valu = results[iters]
         # Fixed grid/block geometry: wave count must not change with the
@@ -105,7 +108,9 @@ def test_real_hardware_counter_workload_scaling(tmp_path):
 ])
 def test_amd_hardware_counters_requires_names(tmp_path, bad_mode, match):
     with pytest.raises((RuntimeError, ValueError), match=match):
-        profiler.start(str(tmp_path / "bad"), backend="amd", hook="triton",
+        profiler.start(str(tmp_path / "bad"),
+                       backend="amd",
+                       hook="triton",
                        mode=bad_mode)
 
 
@@ -140,7 +145,10 @@ def test_amd_hardware_counters_malformed_input_degrades_gracefully(
     # Malformed/degenerate counter requests must never crash the session;
     # they either resolve something sane (e.g. deduplicated names) or
     # degrade cleanly with a reason in degrade_reasons.
-    session = profiler.start(str(path), backend="amd", hook="triton", mode=mode)
+    session = profiler.start(str(path),
+                             backend="amd",
+                             hook="triton",
+                             mode=mode)
     try:
         add_kernel[grid](x, y, out, n, BLOCK=1024)
         torch.cuda.synchronize()

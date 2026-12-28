@@ -17,7 +17,6 @@ triton = pytest.importorskip("triton")
 import triton.language as tl
 from flagtree import profiler
 
-
 # FlagPrism: requesting resource_usage and theoretical_occupancy together
 # was found to occasionally race with rocprofiler-sdk/HSA's device-record
 # delivery (see test_amd_occupancy.py's note and AmdProfiler.cpp's
@@ -60,7 +59,9 @@ def test_hip_graph_launch_is_tracked_and_degrades_resource_usage(tmp_path):
     for attempt in range(_ROCPROFILER_RECORD_DROP_ATTEMPTS):
         path = tmp_path / f"graph_{attempt}"
         session = profiler.start(
-            str(path), backend="amd", hook="triton",
+            str(path),
+            backend="amd",
+            hook="triton",
             mode=("runtime_base:vendor_metrics=launch_stats,resource_usage,"
                   "kernel_duration,theoretical_occupancy:runtime_events=true"))
         try:
@@ -72,7 +73,8 @@ def test_hip_graph_launch_is_tracked_and_degrades_resource_usage(tmp_path):
         assert torch.equal(out, x + y)
         document = json.loads(path.with_suffix(".vendor.json").read_text())
         kernels = [
-            a for a in document["associations"] if a["source"] == "amd_activity"
+            a for a in document["associations"]
+            if a["source"] == "amd_activity"
         ]
         runtime_calls = [
             a for a in document["associations"]
@@ -90,9 +92,10 @@ def test_hip_graph_launch_is_tracked_and_degrades_resource_usage(tmp_path):
     # instead of silently reporting stale or wrong data.
     for kernel in kernels:
         assert "amd.theoretical_occupancy_pct(pty)" not in kernel["metrics"]
-        assert "not a hipModuleLaunchKernel-style launch" in kernel.get("note", "")
+        assert "not a hipModuleLaunchKernel-style launch" in kernel.get(
+            "note", "")
     assert any("unavailable for" in reason
-              for reason in document["degrade_reasons"])
+               for reason in document["degrade_reasons"])
 
 
 def test_cooperative_kernel_launch_is_tracked(tmp_path):
@@ -104,7 +107,11 @@ def test_cooperative_kernel_launch_is_tracked(tmp_path):
     out = torch.empty_like(x)
     grid = (64, )
 
-    compiled = add_kernel[grid](x, y, out, n, BLOCK=1024,
+    compiled = add_kernel[grid](x,
+                                y,
+                                out,
+                                n,
+                                BLOCK=1024,
                                 launch_cooperative_grid=True)
     torch.cuda.synchronize()
     assert getattr(compiled.metadata, "launch_cooperative_grid", False) is True
@@ -112,10 +119,19 @@ def test_cooperative_kernel_launch_is_tracked(tmp_path):
 
     path = tmp_path / "cooperative"
     session = profiler.start(
-        str(path), backend="amd", hook="triton",
-        mode="runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true")
+        str(path),
+        backend="amd",
+        hook="triton",
+        mode=
+        "runtime_base:vendor_metrics=launch_stats,kernel_duration:runtime_events=true"
+    )
     try:
-        add_kernel[grid](x, y, out, n, BLOCK=1024, launch_cooperative_grid=True)
+        add_kernel[grid](x,
+                         y,
+                         out,
+                         n,
+                         BLOCK=1024,
+                         launch_cooperative_grid=True)
         torch.cuda.synchronize()
     finally:
         profiler.finalize(session)

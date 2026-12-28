@@ -229,10 +229,10 @@ public:
         result.degradeReasons.push_back(
             "hardware_counters requested but no counter values were "
             "collected; check amd_hardware_counters counter names");
-        result.enabledMetrics.erase(
-            std::remove(result.enabledMetrics.begin(),
-                       result.enabledMetrics.end(), "hardware_counters"),
-            result.enabledMetrics.end());
+        result.enabledMetrics.erase(std::remove(result.enabledMetrics.begin(),
+                                                result.enabledMetrics.end(),
+                                                "hardware_counters"),
+                                    result.enabledMetrics.end());
       }
     }
     for (const auto &metric : plan.requested.vendorMetrics)
@@ -279,7 +279,8 @@ private:
         agentId,
         [](rocprofiler_agent_id_t, rocprofiler_counter_id_t *counters,
            size_t numCounters, void *data) {
-          auto *out = static_cast<std::vector<rocprofiler_counter_id_t> *>(data);
+          auto *out =
+              static_cast<std::vector<rocprofiler_counter_id_t> *>(data);
           out->insert(out->end(), counters, counters + numCounters);
           return ROCPROFILER_STATUS_SUCCESS;
         },
@@ -288,9 +289,9 @@ private:
     std::set<std::string> matched;
     for (auto counterId : available) {
       rocprofiler_counter_info_v0_t info{};
-      if (rocprofiler_query_counter_info(
-              counterId, ROCPROFILER_COUNTER_INFO_VERSION_0, &info) !=
-          ROCPROFILER_STATUS_SUCCESS)
+      if (rocprofiler_query_counter_info(counterId,
+                                         ROCPROFILER_COUNTER_INFO_VERSION_0,
+                                         &info) != ROCPROFILER_STATUS_SUCCESS)
         continue;
       if (!info.name)
         continue;
@@ -304,12 +305,14 @@ private:
     }
     rocprofiler_counter_config_id_t configId{0};
     if (!resolved.empty())
-      checkRocprofiler(rocprofiler_create_counter_config(
-                           agentId, resolved.data(), resolved.size(), &configId),
-                       "create counter config");
+      checkRocprofiler(
+          rocprofiler_create_counter_config(agentId, resolved.data(),
+                                            resolved.size(), &configId),
+          "create counter config");
     for (const auto &name : requestedCounterNames)
       if (!matched.count(name) &&
-          std::find(unresolvedCounterNames.begin(), unresolvedCounterNames.end(),
+          std::find(unresolvedCounterNames.begin(),
+                    unresolvedCounterNames.end(),
                     name) == unresolvedCounterNames.end())
         unresolvedCounterNames.push_back(name);
     agentCounterConfigs[agentId.handle] = configId;
@@ -532,8 +535,7 @@ public:
 };
 
 void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
-                                 rocprofiler_user_data_t *,
-                                 void *) noexcept {
+                                 rocprofiler_user_data_t *, void *) noexcept {
   if (inCollector ||
       record.kind != ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API)
     return;
@@ -541,8 +543,7 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
   try {
     CollectorGuard guard;
     const auto correlationId = record.correlation_id.internal;
-    const auto op =
-        rocprofiler_hip_runtime_api_id_t(record.operation);
+    const auto op = rocprofiler_hip_runtime_api_id_t(record.operation);
     if (record.phase == ROCPROFILER_CALLBACK_PHASE_EXIT) {
       if (!self.runtimeEvents || !isTrackedLaunchOrCopy(op))
         return;
@@ -561,8 +562,7 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
         event.vendorMetrics["amd.activity_kind"] = std::string("host_api");
         event.vendorMetrics["amd.timestamp_source"] =
             std::string("rocprofiler_sdk_callback_host");
-        event.vendorMetrics["amd.host_thread_id"] =
-            uint64_t(record.thread_id);
+        event.vendorMetrics["amd.host_thread_id"] = uint64_t(record.thread_id);
         self.events.push_back(std::move(event));
       }
       return;
@@ -586,9 +586,8 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
       rocprofiler_get_timestamp(&launch.begin);
       launch.apiName = "hip_api";
     }
-    auto *data =
-        static_cast<rocprofiler_callback_tracing_hip_api_data_t *>(
-            record.payload);
+    auto *data = static_cast<rocprofiler_callback_tracing_hip_api_data_t *>(
+        record.payload);
     if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipMemcpyAsync) {
       launch.memoryKind = "memcpy";
       launch.bytes = data->args.hipMemcpyAsync.sizeBytes;
@@ -608,25 +607,28 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
       launch.function = p.func;
       launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
       launch.shared = p.sharedMemBytes;
-      launch.metrics = {{"amd.grid_x(pty)", uint64_t(p.gridDimX)},
-                        {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
-                        {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
-                        {"amd.block_x(pty)", uint64_t(p.blockDimX)},
-                        {"amd.block_y(pty)", uint64_t(p.blockDimY)},
-                        {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
-                        {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
-    } else if (op == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel) {
+      launch.metrics = {
+          {"amd.grid_x(pty)", uint64_t(p.gridDimX)},
+          {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
+          {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
+          {"amd.block_x(pty)", uint64_t(p.blockDimX)},
+          {"amd.block_y(pty)", uint64_t(p.blockDimY)},
+          {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
+          {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
+    } else if (
+        op == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel) {
       const auto &p = data->args.hipModuleLaunchCooperativeKernel;
       launch.function = p.func;
       launch.threads = uint64_t(p.blockDimX) * p.blockDimY * p.blockDimZ;
       launch.shared = p.sharedMemBytes;
-      launch.metrics = {{"amd.grid_x(pty)", uint64_t(p.gridDimX)},
-                        {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
-                        {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
-                        {"amd.block_x(pty)", uint64_t(p.blockDimX)},
-                        {"amd.block_y(pty)", uint64_t(p.blockDimY)},
-                        {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
-                        {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
+      launch.metrics = {
+          {"amd.grid_x(pty)", uint64_t(p.gridDimX)},
+          {"amd.grid_y(pty)", uint64_t(p.gridDimY)},
+          {"amd.grid_z(pty)", uint64_t(p.gridDimZ)},
+          {"amd.block_x(pty)", uint64_t(p.blockDimX)},
+          {"amd.block_y(pty)", uint64_t(p.blockDimY)},
+          {"amd.block_z(pty)", uint64_t(p.blockDimZ)},
+          {"amd.dynamic_shared_memory_bytes(pty)", launch.shared}};
     }
     std::lock_guard<std::mutex> lock(self.eventMutex);
     if (device >= 0)
@@ -643,8 +645,7 @@ void AmdProfiler::hipApiCallback(rocprofiler_callback_tracing_record_t record,
 void AmdProfiler::bufferCallback(rocprofiler_context_id_t,
                                  rocprofiler_buffer_id_t,
                                  rocprofiler_record_header_t **headers,
-                                 size_t numHeaders, void *,
-                                 uint64_t) noexcept {
+                                 size_t numHeaders, void *, uint64_t) noexcept {
   auto &self = instance();
   try {
     CollectorGuard guard;
@@ -891,12 +892,11 @@ int amdToolInit(rocprofiler_client_finalize_t, void *) {
   rocprofiler_context_id_t ctx{0};
   checkRocprofiler(rocprofiler_create_context(&ctx), "create context");
   rocprofiler_buffer_id_t buf{0};
-  checkRocprofiler(
-      rocprofiler_create_buffer(ctx, 8 * 1024 * 1024, 2048,
-                                ROCPROFILER_BUFFER_POLICY_LOSSLESS,
-                                &proton::AmdProfiler::bufferCallback, nullptr,
-                                &buf),
-      "create buffer");
+  checkRocprofiler(rocprofiler_create_buffer(
+                       ctx, 8 * 1024 * 1024, 2048,
+                       ROCPROFILER_BUFFER_POLICY_LOSSLESS,
+                       &proton::AmdProfiler::bufferCallback, nullptr, &buf),
+                   "create buffer");
   checkRocprofiler(
       rocprofiler_configure_buffer_tracing_service(
           ctx, ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH, nullptr, 0, buf),
@@ -905,11 +905,11 @@ int amdToolInit(rocprofiler_client_finalize_t, void *) {
       rocprofiler_configure_buffer_tracing_service(
           ctx, ROCPROFILER_BUFFER_TRACING_MEMORY_COPY, nullptr, 0, buf),
       "configure memory copy buffer tracing service");
-  checkRocprofiler(
-      rocprofiler_configure_callback_tracing_service(
-          ctx, ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API, nullptr, 0,
-          &proton::AmdProfiler::hipApiCallback, nullptr),
-      "configure callback tracing service");
+  checkRocprofiler(rocprofiler_configure_callback_tracing_service(
+                       ctx, ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API,
+                       nullptr, 0, &proton::AmdProfiler::hipApiCallback,
+                       nullptr),
+                   "configure callback tracing service");
   // Registered unconditionally (same as the services above); gated at
   // runtime by AmdProfiler::hardwareCountersEnabled, since which counters
   // (if any) a session wants is only known once profiler.start() runs,
@@ -929,10 +929,9 @@ void amdToolFini(void *) {}
 
 } // namespace
 
-extern "C" rocprofiler_tool_configure_result_t *
-rocprofiler_configure(uint32_t /*version*/, const char * /*runtime_version*/,
-                      uint32_t priority,
-                      rocprofiler_client_id_t *client_id) ROCPROFILER_PUBLIC_API;
+extern "C" rocprofiler_tool_configure_result_t *rocprofiler_configure(
+    uint32_t /*version*/, const char * /*runtime_version*/, uint32_t priority,
+    rocprofiler_client_id_t *client_id) ROCPROFILER_PUBLIC_API;
 
 extern "C" rocprofiler_tool_configure_result_t *
 rocprofiler_configure(uint32_t /*version*/, const char * /*runtime_version*/,

@@ -11,7 +11,6 @@ triton = pytest.importorskip("triton")
 import triton.language as tl
 from flagtree import profiler
 
-
 # FlagPrism: with both `resource_usage` and `theoretical_occupancy`
 # requested, rocprofiler-sdk/HSA was found to occasionally fail to deliver
 # a kernel dispatch's device-side record at all -- a genuine, timing-
@@ -48,9 +47,12 @@ def test_module_theoretical_occupancy(tmp_path, num_warps, block):
     for attempt in range(_ROCPROFILER_RECORD_DROP_ATTEMPTS):
         path = tmp_path / f"occupancy_{attempt}"
         session = profiler.start(
-            str(path), backend="amd", hook="triton",
-            mode=("runtime_base:vendor_metrics=theoretical_occupancy,launch_stats,"
-                  "resource_usage:runtime_events=true"))
+            str(path),
+            backend="amd",
+            hook="triton",
+            mode=
+            ("runtime_base:vendor_metrics=theoretical_occupancy,launch_stats,"
+             "resource_usage:runtime_events=true"))
         try:
             occupancy_copy[(1, )](x, y, block, num_warps=num_warps)
         finally:
@@ -58,17 +60,18 @@ def test_module_theoretical_occupancy(tmp_path, num_warps, block):
         torch.testing.assert_close(y, x + 1)
         document = json.loads(path.with_suffix(".vendor.json").read_text())
         kernels = [
-            a for a in document["associations"] if a["source"] == "amd_activity"
+            a for a in document["associations"]
+            if a["source"] == "amd_activity"
         ]
         if len(kernels) == 1:
             break
-    assert len(kernels) == 1, (
-        f"kernel-dispatch record missing across all "
-        f"{_ROCPROFILER_RECORD_DROP_ATTEMPTS} attempts")
+    assert len(kernels) == 1, (f"kernel-dispatch record missing across all "
+                               f"{_ROCPROFILER_RECORD_DROP_ATTEMPTS} attempts")
     metrics = kernels[0]["metrics"]
-    assert "amd.theoretical_occupancy_pct(pty)" in metrics, kernels[0].get("note")
+    assert "amd.theoretical_occupancy_pct(pty)" in metrics, kernels[0].get(
+        "note")
     threads = (metrics["amd.block_x(pty)"] * metrics["amd.block_y(pty)"] *
-              metrics["amd.block_z(pty)"])
+               metrics["amd.block_z(pty)"])
     assert threads == metrics["amd.threads_per_block(pty)"]
 
     runtime = ctypes.CDLL("libamdhip64.so")
@@ -90,12 +93,21 @@ def test_module_theoretical_occupancy(tmp_path, num_warps, block):
 
 @triton.jit
 def _matmul_kernel(
-    a_ptr, b_ptr, c_ptr,
-    M, N, K,
-    stride_am, stride_ak,
-    stride_bk, stride_bn,
-    stride_cm, stride_cn,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -128,7 +140,7 @@ def test_resource_usage_under_register_and_lds_pressure(tmp_path):
     c = torch.empty((M, N), device="cuda", dtype=torch.float32)
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
     args = (a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0),
-           b.stride(1), c.stride(0), c.stride(1))
+            b.stride(1), c.stride(0), c.stride(1))
     kwargs = dict(BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K)
 
     _matmul_kernel[grid](*args, **kwargs)
@@ -139,7 +151,9 @@ def test_resource_usage_under_register_and_lds_pressure(tmp_path):
     for attempt in range(_ROCPROFILER_RECORD_DROP_ATTEMPTS):
         path = tmp_path / f"matmul_{attempt}"
         session = profiler.start(
-            str(path), backend="amd", hook="triton",
+            str(path),
+            backend="amd",
+            hook="triton",
             mode=("runtime_base:vendor_metrics=launch_stats,resource_usage,"
                   "kernel_duration,theoretical_occupancy:runtime_events=true"))
         try:
@@ -151,16 +165,26 @@ def test_resource_usage_under_register_and_lds_pressure(tmp_path):
         document = json.loads(path.with_suffix(".vendor.json").read_text())
         assert not document["degrade_reasons"]
         kernels = [
-            a for a in document["associations"] if a["source"] == "amd_activity"
+            a for a in document["associations"]
+            if a["source"] == "amd_activity"
         ]
         if len(kernels) == 3:
             break
     assert len(kernels) == 3, (
         f"kernel-dispatch records missing across all "
         f"{_ROCPROFILER_RECORD_DROP_ATTEMPTS} attempts (got {len(kernels)}/3)")
-    registers = {k["metrics"]["amd.registers_per_thread(pty)"] for k in kernels}
-    shared = {k["metrics"]["amd.dynamic_shared_memory_bytes(pty)"] for k in kernels}
-    occupancy = {k["metrics"]["amd.theoretical_occupancy_pct(pty)"] for k in kernels}
+    registers = {
+        k["metrics"]["amd.registers_per_thread(pty)"]
+        for k in kernels
+    }
+    shared = {
+        k["metrics"]["amd.dynamic_shared_memory_bytes(pty)"]
+        for k in kernels
+    }
+    occupancy = {
+        k["metrics"]["amd.theoretical_occupancy_pct(pty)"]
+        for k in kernels
+    }
     # Repeated launches of the same compiled kernel must report identical,
     # non-trivial resource usage, not noise.
     assert len(registers) == 1 and next(iter(registers)) > 0
