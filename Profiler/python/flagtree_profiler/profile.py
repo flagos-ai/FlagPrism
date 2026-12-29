@@ -1648,8 +1648,9 @@ def start(
                               If not provided, the output directory is "profile-run".
         backend (str, optional): The backend to use for profiling.
         Available options include None, "cupti", "nvidia", "cuda",
-            "cupti_pcsampling", "instrumentation", "roctracer", "enflame",
-            "cann", "mthreads", "tianshu", "metax", "hcu", and "hygon".
+            "cupti_pcsampling", "instrumentation", "roctracer", "amd",
+            "enflame", "ascend", "cann", "mthreads", "iluvatar", "tianshu",
+            "metax", "hcu", and "hygon".
                                  Defaults to None, which automatically selects the backend matching the current active runtime.
         context (str, optional): The context to use for profiling.
                                  Available options are ["shadow", "python"].

@@ -549,10 +549,17 @@ void dumpKernelMetricTrace(
       // fell through to the "cann_runtime:" default below.
       const bool isHcuRuntime = vendorSource.rfind("hcu_", 0) == 0;
       const bool isAmdRuntime = vendorSource.rfind("amd_", 0) == 0;
-      const auto runtimeCategory = isMthreadsRuntime ? "mthreads_runtime:"
-                                   : isHcuRuntime    ? "hcu_runtime:"
-                                   : isAmdRuntime    ? "amd_runtime:"
-                                                     : "cann_runtime:";
+      const bool isEnflameRuntime = vendorSource.rfind("topspti_", 0) == 0 ||
+                                    vendorSource.rfind("enflame_", 0) == 0;
+      const bool isIluvatarRuntime = vendorSource.rfind("ixkn_", 0) == 0 ||
+                                     vendorSource.rfind("tianshu_", 0) == 0 ||
+                                     vendorSource.rfind("iluvatar_", 0) == 0;
+      const auto runtimeCategory = isMthreadsRuntime   ? "mthreads_runtime:"
+                                   : isHcuRuntime      ? "hcu_runtime:"
+                                   : isAmdRuntime      ? "amd_runtime:"
+                                   : isEnflameRuntime  ? "enflame_runtime:"
+                                   : isIluvatarRuntime ? "iluvatar_runtime:"
+                                                       : "cann_runtime:";
       // FlagPrism：label MACA device events with their real collector.
       element["cat"] =
           vendorSource.rfind("mcpti_", 0) == 0

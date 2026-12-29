@@ -54,7 +54,7 @@ const VendorAdapter *VendorAdapterRegistry::find(const std::string &name) {
     return &EnflameAdapter::instance();
 #endif
 #ifdef FLAGPRISM_PROFILER_ASCEND
-  if (lower == "cann") {
+  if (lower == "cann" || lower == "ascend" || lower == "npu") {
     return &CannAdapter::instance();
   }
 #endif

@@ -195,7 +195,9 @@ def _target_backend(metadata: dict) -> str:
 def _debug_launch_hidden_arg_enabled(metadata: dict) -> bool:
     if _target_backend(metadata) not in {
             "hip",
+            "amd",
             "hcu",
+            "hygon",
             "ascend",
             "cann",
             "npu",
@@ -214,6 +216,7 @@ def _debug_launch_hidden_arg_enabled(metadata: dict) -> bool:
             "nvidia",
             "gcu",
             "enflame",
+            "tops",
     }:
         return False
     # Keep the environment variable as a compatibility hook for subprocesses

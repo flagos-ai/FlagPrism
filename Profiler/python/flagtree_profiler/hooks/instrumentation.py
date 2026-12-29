@@ -16,6 +16,10 @@ try:
 except ImportError:
     triton_amd = None
 try:
+    from triton._C.libtriton import hcu as triton_hcu
+except ImportError:
+    triton_hcu = None
+try:
     from triton._C.libtriton import nvidia as triton_nvidia
 except ImportError:
     triton_nvidia = None
@@ -228,13 +232,17 @@ def _interpret_mode(
 
 
 def _get_backend_name() -> str:
-    backend = triton.runtime.driver.active.get_current_target().backend
+    driver = triton.runtime.driver.active
+    backend = driver.get_current_target().backend
     if backend == "cuda":
-        return "nvidia"
+        if "nvidia" in backends:
+            return "nvidia"
     elif backend == "hip":
-        return "amd"
-    else:
-        raise RuntimeError(f"Unsupported backend: {backend}")
+        if ".hcu." in type(driver).__module__ and "hcu" in backends:
+            return "hcu"
+        if "amd" in backends:
+            return "amd"
+    raise RuntimeError(f"Unsupported backend: {backend}")
 
 
 class InstrumentationHook(TimelineInstrumentationMixin, Hook):
@@ -422,14 +430,16 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
 
             triton_proton.add_allocate_proton_shared_memory(pm)
 
-            if mode.Optimize.SCHED_BARRIERS in self.mode.optimizations and backend_name == "amd":
+            if mode.Optimize.SCHED_BARRIERS in self.mode.optimizations and backend_name in {
+                    "amd", "hcu"
+            }:
                 triton_proton.add_sched_barriers(pm)
 
         def to_llvm_passes(pm):
             triton_proton.add_allocate_proton_global_scratch_buffer(pm)
             if backend_name == "nvidia":
                 triton_proton.add_convert_proton_nvidia_gpu_to_llvm(pm)
-            elif backend_name == "amd":
+            elif backend_name in {"amd", "hcu"}:
                 arch = triton.runtime.driver.active.utils.get_device_properties(
                     device)["arch"].split(":")[0]
                 triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
@@ -577,6 +587,9 @@ class InstrumentationHook(TimelineInstrumentationMixin, Hook):
             elif backend_name == "amd":
                 if triton_amd is not None:
                     triton_amd.load_dialects(context)
+            elif backend_name == "hcu":
+                if triton_hcu is not None:
+                    triton_hcu.load_dialects(context)
             triton_proton.load_dialects(context)
             module = triton_ir.parse_mlir_module(ir_path, context)
             module.context = context

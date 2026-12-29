@@ -81,8 +81,9 @@ FLAGPRISM_BACKEND=nvidia TRITON_BUILD_FLAGPRISM=ON \
 
 This installs `flagtree.profiler` and `flagtree.debugger` in the FlagTree
 wheel. For Moore Threads, set both backend variables to `mthreads`. With
-a FlagTree build configured for AMD or Tianshu, select `FLAGPRISM_BACKEND=amd`
-or `FLAGPRISM_BACKEND=tianshu`, respectively. The AMD build requires ROCm
+a FlagTree build configured for AMD or Iluvatar, select `FLAGPRISM_BACKEND=amd`
+or `FLAGPRISM_BACKEND=iluvatar` (`tianshu` is also accepted as an alias),
+respectively. The AMD build requires ROCm
 and includes rocprofiler-sdk (kernel/memcpy device timing and hardware
 counters) and the Detail recorder.
 

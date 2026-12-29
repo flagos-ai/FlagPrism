@@ -9,6 +9,18 @@ import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
+_SUPPORTED_BACKENDS = frozenset({
+    "all",
+    "ascend",
+    "mthreads",
+    "iluvatar",
+    "enflame",
+    "nvidia",
+    "amd",
+    "metax",
+    "hcu",
+})
+
 
 def _check_env_flag(name: str, default: str = "") -> bool:
     return os.getenv(name, default).upper() in ("ON", "1", "YES", "TRUE", "Y")
@@ -89,10 +101,15 @@ class FlagPrismBuildConfig:
         # a plain `FLAGTREE_BACKEND=amd` build never tells the Profiler
         # CMakeLists which backend is active, so it defaults to requiring
         # CUDA/CUPTI and fails with "CUPTI include directory not defined".
-        backend = (os.getenv("FLAGPRISM_BACKEND", "").strip()
-                   or os.getenv("FLAGTREE_BACKEND", "").strip())
-        if backend.lower() in ("iluvatar", "corex"):
-            backend = "tianshu"
+        explicit_backend = os.getenv("FLAGPRISM_BACKEND", "").strip().lower()
+        flagtree_backend = os.getenv("FLAGTREE_BACKEND", "").strip().lower()
+        if explicit_backend:
+            backend = explicit_backend
+        elif flagtree_backend and (self.enabled
+                                   or flagtree_backend in _SUPPORTED_BACKENDS):
+            backend = flagtree_backend
+        else:
+            backend = ""
         if backend:
             args.append("-DFLAGPRISM_BACKEND=" + backend)
         if self.enabled:
