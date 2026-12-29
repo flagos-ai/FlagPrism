@@ -60,11 +60,11 @@ native runtime，并写入同一个 FlagTree wheel。使用
 package。当前只支持“FlagPrism 联合构建”和“core-only”两种发布模式，不提供
 Debugger-only、Profiler-only 或独立工具 wheel。
 
-构建纯天数版本时设置 `FLAGPRISM_BACKEND=tianshu`。该模式只编译 Tianshu/CoreX
+构建纯天数版本时设置 `FLAGTREE_BACKEND=iluvatar`（或 `FLAGPRISM_BACKEND=iluvatar`，兼容旧别名 `tianshu`）。该模式只编译 Iluvatar/CoreX
 适配，不会探测或链接昇腾 CANN：
 
 ```bash
-FLAGPRISM_BACKEND=tianshu TRITON_BUILD_FLAGPRISM=ON \
+FLAGTREE_BACKEND=iluvatar TRITON_BUILD_FLAGPRISM=ON \
 python3 -m pip install . --no-build-isolation
 ```
 

@@ -1955,14 +1955,14 @@ def launch_context(
 
                 torch_npu.npu.synchronize()
             # Native HIP/MACA transfers synchronize the exact launch stream.
-            elif backend in {"metax", "maca", "hip", "hcu"}:
+            elif backend in {"metax", "maca", "hip", "hcu", "hygon", "amd"}:
                 pass
             # FlagPrism end
             elif backend in {"tianshu", "corex", "iluvatar"}:
                 import torch
 
                 torch.cuda.synchronize()
-            elif backend in {"gcu", "enflame"}:
+            elif backend in {"gcu", "enflame", "tops"}:
                 import torch
 
                 torch.gcu.synchronize()

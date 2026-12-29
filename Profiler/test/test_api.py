@@ -4,6 +4,7 @@ No GPU kernel should be declared in this test.
 Profile correctness tests involving GPU kernels should be placed in `test_profile.py`.
 """
 
+import importlib
 import json
 import flagtree.profiler as profiler
 import pathlib
@@ -15,13 +16,32 @@ from flagtree.profiler.hooks.hook import HookManager, RecordingAllocator
 from flagtree.profiler.hooks.launch import LaunchHook
 from flagtree.profiler.hooks.instrumentation import InstrumentationHook
 
+_profile_module = importlib.import_module("flagtree.profiler.profile")
 
-def _uses_cann_runtime():
+
+def _uses_single_session_vendor_runtime():
+    try:
+        selected = _profile_module._select_backend()
+    except Exception:
+        return False
+    return selected not in {"nvidia", "cupti", "roctracer"}
+
+
+def _lacks_gpu_instrumentation_runtime():
     try:
         backend = triton.runtime.driver.active.get_current_target().backend
     except RuntimeError:
         return False
-    return backend in {"ascend", "npu"}
+    return backend not in {"cuda", "hip"}
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_active_sessions():
+    yield
+    try:
+        profiler.finalize()
+    except Exception:
+        _profile_module._drop_all_sessions()
 
 
 def test_profile_single_session(tmp_path: pathlib.Path):
@@ -52,8 +72,8 @@ def test_profile_single_session(tmp_path: pathlib.Path):
     assert temp_file2.exists()
 
 
-@pytest.mark.skipif(_uses_cann_runtime(),
-                    reason="CANN sessions cannot overlap")
+@pytest.mark.skipif(_uses_single_session_vendor_runtime(),
+                    reason="Vendor adapter sessions cannot overlap")
 def test_profile_multiple_sessions(tmp_path: pathlib.Path):
     temp_file0 = tmp_path / "test_profile0.hatchet"
     session_id0 = profiler.start(str(temp_file0.with_suffix("")))
@@ -144,7 +164,7 @@ def test_hook(tmp_path: pathlib.Path):
     assert temp_file.exists()
 
 
-@pytest.mark.skipif(_uses_cann_runtime(),
+@pytest.mark.skipif(_lacks_gpu_instrumentation_runtime(),
                     reason="native instrumentation hooks require CUDA or HIP")
 def test_hook_manager(tmp_path: pathlib.Path):
     # Launch hook is a singleton

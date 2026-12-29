@@ -313,7 +313,8 @@ makeVendorMetrics(const VendorMetricAssociation &association,
     const bool isAlreadyNamespacedMetric =
         isMthreadsMetric || name.rfind("hcu.", 0) == 0 ||
         name.rfind("amd.", 0) == 0 || name.rfind("metax.", 0) == 0 ||
-        name.rfind("tianshu.", 0) == 0;
+        name.rfind("tianshu.", 0) == 0 || name.rfind("iluvatar.", 0) == 0 ||
+        name.rfind("enflame.", 0) == 0;
     // FlagPrism: keep vendor namespaces distinct when adapters share the
     // common artifact overlay path.
     const auto prefix =
@@ -1036,9 +1037,16 @@ bool SessionManager::isActiveSessionForProfiler(
   std::shared_lock<std::shared_mutex> lock(mutex);
   auto session = sessions.find(sessionId);
   auto active = activeSessions.find(sessionId);
-  return session != sessions.end() && active != activeSessions.end() &&
-         active->second &&
-         toLower(session->second->profilerName) == toLower(profilerName);
+  if (session == sessions.end() || active == activeSessions.end() ||
+      !active->second) {
+    return false;
+  }
+  const auto wanted = toLower(profilerName);
+  if (toLower(session->second->profilerName) == wanted) {
+    return true;
+  }
+  return session->second->vendorAdapter != nullptr &&
+         toLower(session->second->vendorAdapter->getName()) == wanted;
 }
 
 void SessionManager::finalizeSession(size_t sessionId,

@@ -20,8 +20,8 @@ option(TRITON_BUILD_FLAGPRISM
        "Build the bundled FlagPrism debugger and profiler"
        ${_flagprism_default})
 
-# FlagPrism：register the MetaX backend and MACA alias.
-set(_flagprism_supported_backends all ascend mthreads tianshu enflame nvidia amd metax hcu)
+# FlagPrism：align canonical backend names with FlagTree.
+set(_flagprism_supported_backends all ascend mthreads iluvatar enflame nvidia amd metax hcu)
 if(FLAGTREE_BACKEND STREQUAL "metax" OR FLAGTREE_BACKEND STREQUAL "maca")
   set(FLAGPRISM_BACKEND "metax" CACHE STRING "FlagPrism backend" )
 endif()
@@ -30,24 +30,15 @@ if(FLAGPRISM_BACKEND STREQUAL "maca")
 endif()
 # FlagPrism end
 set(_flagprism_backend_default "all")
-if(FLAGTREE_BACKEND STREQUAL "hcu")
-  set(_flagprism_backend_default "hcu")
-elseif(FLAGTREE_BACKEND STREQUAL "enflame")
-  set(_flagprism_backend_default "enflame")
-elseif(FLAGTREE_BACKEND STREQUAL "ascend")
-  set(_flagprism_backend_default "ascend")
-elseif(FLAGTREE_BACKEND STREQUAL "tianshu" OR
-       FLAGTREE_BACKEND STREQUAL "iluvatar" OR
-       FLAGTREE_BACKEND STREQUAL "corex")
-  set(_flagprism_backend_default "tianshu")
-elseif(FLAGTREE_BACKEND STREQUAL "mthreads" OR
-       FLAGTREE_BACKEND STREQUAL "musa")
-  set(_flagprism_backend_default "mthreads")
-elseif(FLAGTREE_BACKEND STREQUAL "nvidia" OR
-       FLAGTREE_BACKEND STREQUAL "cuda")
-  set(_flagprism_backend_default "nvidia")
-elseif(FLAGTREE_BACKEND MATCHES "^(amd|hip|rocm)$")
-  set(_flagprism_backend_default "amd")
+if(FLAGTREE_BACKEND)
+  string(TOLOWER "${FLAGTREE_BACKEND}" _flagtree_backend_lower)
+  if(_flagtree_backend_lower IN_LIST _flagprism_supported_backends)
+    set(_flagprism_backend_default "${_flagtree_backend_lower}")
+  elseif(_flagtree_backend_lower MATCHES "^(tianshu|corex)$")
+    set(_flagprism_backend_default "iluvatar")
+  elseif(_flagtree_backend_lower STREQUAL "maca")
+    set(_flagprism_backend_default "metax")
+  endif()
 endif()
 list(JOIN _flagprism_supported_backends ", " _flagprism_backend_choices)
 if(NOT FLAGPRISM_BACKEND)
@@ -55,13 +46,24 @@ if(NOT FLAGPRISM_BACKEND)
       "FlagPrism vendor backend to compile" FORCE)
 endif()
 string(TOLOWER "${FLAGPRISM_BACKEND}" FLAGPRISM_BACKEND)
-# FlagPrism: accept the CUDA spelling used by existing FlagTree build
-# invocations, while keeping NVIDIA as the canonical backend name internally.
+# FlagPrism: accept vendor/SDK spellings while keeping FlagTree's canonical
+# backend names internally.
 if(FLAGPRISM_BACKEND STREQUAL "cuda")
   set(FLAGPRISM_BACKEND "nvidia")
-elseif(FLAGPRISM_BACKEND STREQUAL "iluvatar" OR
-       FLAGPRISM_BACKEND STREQUAL "corex")
-  set(FLAGPRISM_BACKEND "tianshu")
+elseif(FLAGPRISM_BACKEND MATCHES "^(tianshu|corex)$")
+  set(FLAGPRISM_BACKEND "iluvatar")
+elseif(FLAGPRISM_BACKEND MATCHES "^(cann|npu)$")
+  set(FLAGPRISM_BACKEND "ascend")
+elseif(FLAGPRISM_BACKEND STREQUAL "musa")
+  set(FLAGPRISM_BACKEND "mthreads")
+elseif(FLAGPRISM_BACKEND STREQUAL "maca")
+  set(FLAGPRISM_BACKEND "metax")
+elseif(FLAGPRISM_BACKEND MATCHES "^(gcu|tops)$")
+  set(FLAGPRISM_BACKEND "enflame")
+elseif(FLAGPRISM_BACKEND STREQUAL "hygon")
+  set(FLAGPRISM_BACKEND "hcu")
+elseif(FLAGPRISM_BACKEND MATCHES "^(hip|rocm)$")
+  set(FLAGPRISM_BACKEND "amd")
 endif()
 # FlagPrism：expose MetaX in CMake configuration tools.
 set_property(CACHE FLAGPRISM_BACKEND PROPERTY STRINGS ${_flagprism_supported_backends})
@@ -112,9 +114,9 @@ function(flagprism_apply_backend_compile_definitions target)
   elseif(FLAGPRISM_BACKEND STREQUAL "mthreads")
     target_compile_definitions(${target}
       PRIVATE FLAGPRISM_BACKEND_MTHREADS=1)
-  elseif(FLAGPRISM_BACKEND STREQUAL "tianshu")
+  elseif(FLAGPRISM_BACKEND STREQUAL "iluvatar")
     target_compile_definitions(${target}
-      PRIVATE FLAGPRISM_BACKEND_TIANSHU=1)
+      PRIVATE FLAGPRISM_BACKEND_ILUVATAR=1 FLAGPRISM_BACKEND_TIANSHU=1)
   elseif(FLAGPRISM_BACKEND STREQUAL "ascend")
     target_compile_definitions(${target}
       PRIVATE FLAGPRISM_BACKEND_ASCEND=1)
@@ -141,7 +143,7 @@ function(flagprism_enable_debugger_runtime target)
     flagtree_debugger_enable_enflame(${target})
   elseif(FLAGPRISM_BACKEND STREQUAL "mthreads")
     flagtree_debugger_enable_musa(${target})
-  elseif(FLAGPRISM_BACKEND STREQUAL "tianshu")
+  elseif(FLAGPRISM_BACKEND STREQUAL "iluvatar")
     flagtree_debugger_enable_corex(${target})
   elseif(FLAGPRISM_BACKEND STREQUAL "ascend")
     flagtree_debugger_enable_cann(${target})

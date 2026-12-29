@@ -53,7 +53,7 @@ elseif(FLAGPRISM_BACKEND STREQUAL "mthreads")
     lib/Profiler/Vendor/MthreadsProfiler.cpp
     lib/Profiler/Vendor/Mode.cpp
   )
-elseif(FLAGPRISM_BACKEND STREQUAL "tianshu")
+elseif(FLAGPRISM_BACKEND MATCHES "^(iluvatar|tianshu)$")
   add_profiler_library(FlagTreeProfilerTianshu
     lib/Profiler/Vendor/Adapter.cpp
     lib/Profiler/Vendor/TianshuAdapter.cpp

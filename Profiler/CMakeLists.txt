@@ -55,8 +55,8 @@ endif()
 option(FLAGTREE_PROFILER_GPU_RUNTIME
        "Build the CUDA/HIP profiler runtime adapters" ON)
 # FlagPrism：MetaX uses MCPTI instead of CUDA/CUPTI or ROCtracer.
-if(FLAGTREE_BACKEND MATCHES "^(ascend|mthreads|tianshu|enflame|metax|maca)$" OR
-   FLAGPRISM_BACKEND MATCHES "^(ascend|mthreads|tianshu|enflame|metax)$")
+if(FLAGTREE_BACKEND MATCHES "^(ascend|cann|npu|mthreads|musa|iluvatar|tianshu|corex|enflame|gcu|tops|metax|maca)$" OR
+   FLAGPRISM_BACKEND MATCHES "^(ascend|mthreads|iluvatar|tianshu|enflame|metax)$")
 # FlagPrism end
   set(FLAGTREE_PROFILER_GPU_RUNTIME OFF)
 endif()
@@ -180,12 +180,17 @@ function(add_profiler_library name)
     FLAGTREE_PROFILER_CUDA_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_CUDA_RUNTIME}>
     FLAGTREE_PROFILER_ROCTRACER_RUNTIME=$<BOOL:${FLAGTREE_PROFILER_ROCTRACER_RUNTIME}>)
   flagprism_apply_backend_compile_definitions(${name})
-  foreach(vendor IN ITEMS ascend tianshu mthreads nvidia)
+  foreach(vendor IN ITEMS ascend mthreads nvidia)
     if(FLAGPRISM_BACKEND MATCHES "^(all|${vendor})$")
       string(TOUPPER "${vendor}" vendor_define)
       target_compile_definitions(${name} PRIVATE FLAGPRISM_PROFILER_${vendor_define})
     endif()
   endforeach()
+  if(FLAGPRISM_BACKEND MATCHES "^(all|iluvatar|tianshu)$")
+    target_compile_definitions(${name} PRIVATE
+      FLAGPRISM_PROFILER_ILUVATAR
+      FLAGPRISM_PROFILER_TIANSHU)
+  endif()
   if(FLAGTREE_MTHREADS_MUPTI_INCLUDE_DIR AND
      (FLAGPRISM_BACKEND STREQUAL "mthreads" OR
       FLAGPRISM_BACKEND STREQUAL "all"))

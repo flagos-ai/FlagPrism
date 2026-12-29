@@ -122,7 +122,7 @@ set_source_files_properties(
 
 include("${DEBUGGER_ROOT}/lib/Runtime/CoreX.cmake")
 include("${DEBUGGER_ROOT}/lib/Runtime/CUDA.cmake")
-if(NOT FLAGPRISM_BACKEND STREQUAL "tianshu")
+if(NOT FLAGPRISM_BACKEND MATCHES "^(iluvatar|tianshu)$")
   include("${DEBUGGER_ROOT}/lib/Runtime/CANN.cmake")
 endif()
 include("${DEBUGGER_ROOT}/lib/Runtime/MUSA.cmake")

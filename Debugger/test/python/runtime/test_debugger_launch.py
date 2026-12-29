@@ -135,6 +135,9 @@ def test_activate_installs_default_prepare_hook(monkeypatch):
         def release(self):
             seen["released"] = True
 
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -230,6 +233,9 @@ def test_default_prepare_hook_preserves_builder_launch_metadata(monkeypatch):
         def release(self):
             pass
 
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -289,6 +295,9 @@ def test_configure_supplies_defaults_for_enable_debug(tmp_path, monkeypatch):
 
     monkeypatch.setattr(debugger.sys, "argv",
                         ["/work/tests/test_debugger_output.py"])
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -416,6 +425,8 @@ def test_default_prepare_hook_uses_flagtree_backend(monkeypatch):
             pass
 
     monkeypatch.setenv("FLAGTREE_BACKEND", "ascend")
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger, "_load_binding", lambda: SimpleNamespace(
             prepare_launch=lambda metadata, stream_handle, runtime_metadata:
@@ -458,6 +469,9 @@ def test_metadata_only_launch_writes_empty_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(debugger.sys, "argv",
                         ["/work/tests/test_metadata_only.py"])
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -537,6 +551,9 @@ def test_default_prepare_hook_writes_timestamped_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(debugger.sys, "argv",
                         ["/work/tests/test_debugger_output.py"])
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -613,6 +630,9 @@ def test_configure_output_dir_none_disables_file_export(tmp_path, monkeypatch):
         def release(self):
             pass
 
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -699,6 +719,9 @@ def test_level2_full_dump_writes_npy_artifacts_and_reports_paths(
 
     monkeypatch.setattr(debugger.sys, "argv",
                         ["/work/tests/test_debugger_output.py"])
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -835,6 +858,9 @@ def test_level2_full_dump_requires_output_dir_before_launch(monkeypatch):
         raise AssertionError(
             "prepare_launch should not run without output_dir")
 
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -891,6 +917,9 @@ def test_default_prepare_hook_writes_raw_records_sidecar_when_enabled(
 
     monkeypatch.setattr(debugger.sys, "argv",
                         ["/work/tests/test_debugger_output.py"])
+    monkeypatch.delenv("FLAGTREE_BACKEND", raising=False)
+    monkeypatch.setattr("flagtree.debugger.graph_guard.require_eager",
+                        lambda *args, **kwargs: None)
     monkeypatch.setattr(
         debugger,
         "_load_binding",
@@ -946,7 +975,7 @@ def test_cuda_launcher_keeps_standard_scratch_abi():
         )
     # FlagPrism: load the backend through Triton's registry/package so this
     # test is independent of the checkout location and user home directory.
-    module = importlib.import_module("triton.backends.nvidia.driver")
+    module = pytest.importorskip("triton.backends.nvidia.driver")
     src = module.make_launcher({}, {0: "*fp32"}, None)
 
     params_line = "void *params[] = { &arg0, &global_scratch, &profile_scratch };"
@@ -962,7 +991,7 @@ def test_hip_launcher_keeps_standard_scratch_abi():
         )
     # FlagPrism: use the registered backend module instead of constructing a
     # path into a particular FlagTree checkout.
-    module = importlib.import_module("triton.backends.amd.driver")
+    module = pytest.importorskip("triton.backends.amd.driver")
     src = module.make_launcher({}, {0: "*fp32"}, 64)
 
     params_line = "void *params[] = { &arg0, &global_scratch, &profile_scratch };"

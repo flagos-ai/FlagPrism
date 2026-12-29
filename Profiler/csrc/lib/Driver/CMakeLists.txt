@@ -1,7 +1,7 @@
 set(PROFILER_DRIVER_SOURCES
   Device.cpp
 )
-if(FLAGPRISM_BACKEND MATCHES "^(all|tianshu)$")
+if(FLAGPRISM_BACKEND MATCHES "^(all|iluvatar|tianshu)$")
   list(APPEND PROFILER_DRIVER_SOURCES Tianshu/TianshuApi.cpp)
 endif()
 if(FLAGTREE_PROFILER_CUDA_RUNTIME)

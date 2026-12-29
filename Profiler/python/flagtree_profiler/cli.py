@@ -27,10 +27,17 @@ def _set_runtime_device(backend, device):
     if type(device) is not int or device < 0:
         raise ValueError("device must be a nonnegative integer")
     runtimes = {
+        'ascend': ('torch_npu', 'npu'),
         'cann': ('torch_npu', 'npu'),
+        'npu': ('torch_npu', 'npu'),
         'enflame': ('torch_gcu', 'gcu'),
         'gcu': ('torch_gcu', 'gcu'),
         'tops': ('torch_gcu', 'gcu'),
+        'mthreads': ('torch_musa', 'musa'),
+        'musa': ('torch_musa', 'musa'),
+        'iluvatar': (None, 'cuda'),
+        'tianshu': (None, 'cuda'),
+        'corex': (None, 'cuda'),
         'metax': (None, 'cuda'),
         'maca': (None, 'cuda'),
         'nvidia': (None, 'cuda'),
@@ -90,7 +97,9 @@ def parse_arguments():
             # DTK-flavored `hcu`/legacy `roctracer`.
             "amd",
             "instrumentation",
+            "ascend",
             "cann",
+            "npu",
             # FlagPrism：MetaX profiler aliases.
             "metax",
             "maca",
